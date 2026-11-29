@@ -48,6 +48,7 @@ fn bench_model() -> Model {
             pruned_count: 0,
             invalid_utf8_learned_tokens: 0,
             train_notes: String::new(),
+            strict_opt_in: false,
         },
         pretok: PreTokenizerConfig::default(),
         special_tokens: vec![],

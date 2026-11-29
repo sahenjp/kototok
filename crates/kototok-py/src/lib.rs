@@ -23,13 +23,23 @@ struct PyTokenizer {
 #[pymethods]
 impl PyTokenizer {
     /// Load a `.ktok`, HF `tokenizer.json`/directory, `.tiktoken`, `vocab.json`+`merges.txt` directory, or kototok `.json` model.
+    /// Use `mode="strict"` for all refinement layers or `mode="compress"` for none.
     #[staticmethod]
-    #[pyo3(signature = (path, tags = None))]
-    fn load(path: &str, tags: Option<Vec<String>>) -> PyResult<Self> {
+    #[pyo3(signature = (path, tags = None, *, mode = None))]
+    fn load(path: &str, mut tags: Option<Vec<String>>, mode: Option<&str>) -> PyResult<Self> {
+        match mode {
+            Some("compress") => tags = Some(Vec::new()),
+            None | Some("strict") => {}
+            Some(mode) => return Err(to_value_err(format!("unknown segmentation mode {mode:?}"))),
+        }
         let mut model = Model::load_auto(path).map_err(to_value_err)?;
         if let Some(tags) = tags {
             let set: std::collections::HashSet<String> = tags.into_iter().collect();
             model = model.filtered_by_tags(&set);
+        } else if mode.is_none() {
+            model = model.with_default_segmentation();
+        } else {
+            model.metadata.strict_opt_in = false;
         }
         let inner = CoreTokenizer::from_model(model).map_err(to_value_err)?;
         Ok(Self { inner })

@@ -47,6 +47,18 @@ cargo build --release
 ./target/release/kototok export --model models/kototok_global_264k.ktok --output out.tiktoken
 ```
 
+### 日本語と多言語の単語境界を整える（`--mode strict`）
+
+圧縮と単語境界の綺麗さを単一ファイルで切り替えたい場合は `models/kototok_global_264k_strict.ktok`（または Rust ビルド不要の HF 書出版 `models/kototok_global_264k_strict_hf/`）を使います。
+既定の圧縮モードは `kototok_global_264k.ktok` と 68 ドメイン全トークン ID 列が完全一致し（816/816 維持）、CLI の `--mode strict` または Python の `Tokenizer.load(path, mode="strict")` で日本語（Sudachi）と多言語（ICU）の境界補正を有効化できます（日本語 Sudachi 未見 412 文 F1 `0.7460 → 0.8435`・名詞+助詞過結合 `43.9% → 1.2%`、hand-gold 150 文 F1 `0.8115 → 0.9427`・過結合 `57.6% → 2.5%`、UD 16 言語 17 テストセット全 17/17 で F1 向上、68 ドメイン総トークン数は +2.23% 増）。
+
+```bash
+./target/release/kototok encode --model models/kototok_global_264k_strict.ktok \
+  --mode strict --pieces --text "日本の首都で調べる。 The quick brown fox jumps over the lazy dog."
+```
+
+詳細は [eval/global_68/boundary_strict.json](eval/global_68/boundary_strict.json) を参照してください。
+
 ## 手法
 
 ### 非対称 DFA 前処理と UTF-8 原子性
@@ -320,7 +332,7 @@ kototok は上位 7 枠中 5 枠を占めてすべての汎用多言語トーク
 
 ## 配布モデル
 
-学習済みモデル 6 種（`.ktok` バイナリ）と、Rust のビルドなしでそのまま読み込めるフラッグシップの Hugging Face 形式ディレクトリ（`models/kototok_global_264k_hf/`）を `models/` に同梱しています。
+学習済みモデル 7 種（`.ktok` バイナリ）と、Rust のビルドなしでそのまま読み込めるフラッグシップ 2 種の Hugging Face 形式ディレクトリ（`models/kototok_global_264k_hf/`・`models/kototok_global_264k_strict_hf/`）を `models/` に同梱しています。
 `kototok` CLI・Python バインディングは `.ktok` / `json` / `hf` / `hf-dir` / `tiktoken` / `bpe` の全 6 形式を自動で読み書きでき、他のモデルも `kototok export` で任意の形式へ変換できます。
 
 ```python
@@ -334,6 +346,8 @@ tok = Tokenizer.from_file("models/kototok_global_264k_hf/tokenizer.json")
 | --- | ---: | --- |
 | `models/kototok_global_264k_hf/` | 14.6MB | `kototok_global_264k` の Hugging Face 形式ディレクトリ（`tokenizer.json` / `tokenizer_config.json` / `special_tokens_map.json`、語彙 267,817）。`transformers`・`tokenizers`・vLLM 等からビルド不要で直接読込可能（68 ドメイン完全可逆、`Custom Global 264,498` に 68/68・Unicode ストレステスト -35.4%） |
 | `models/kototok_global_264k.ktok` | 39.6MB | 68 ドメイン（58 言語＋数式＋コード 9 言語、1.03GB バランスコーパス＋Unicode 17 ブロックシード）で `--preset global` 学習した多言語フラッグシップモデル。alive vocab 264,498、`invalid_utf8_learned_tokens = 0`、68 ドメイン評価で `Custom Global 264,498` を含む外部 12 モデルに 816/816（仮想最良比 68/68）全勝 |
+| `models/kototok_global_264k_strict_hf/` | 17.4MB | `kototok_global_264k_strict` の `--mode strict` 書き出し版 Hugging Face 形式ディレクトリ（語彙 311,724）。日本語＋多言語境界補正済みの分割を `tokenizers` / `transformers` からビルド不要で直接利用可能 |
+| `models/kototok_global_264k_strict.ktok` | 47.6MB | 既定は圧縮モード（`kototok_global_264k.ktok` と全 68 ドメイン ID 一致・語彙 264,498）。`--mode strict` で日本語（Sudachi）と多言語（ICU）の境界補正を適用（語彙 308,645、UD 17/17 改善、68 ドメイン +2.23%） |
 | `models/kototok_v2s_200k.ktok` | 44.7MB | v2 ベース（776MB コーパス・vocab 200k）に複数 refine を適用したポリシー切替モデル。`tag_ranges`（ja/casual/kozh/okuri/okuedge）+ `tagged_prunes`（okuedge 3,482 件）を内蔵し、alive vocab 281,630。`--mode strict`（既定）/ `--tags ja,casual,kozh,okuri`（balanced）を切替可能 |
 | `models/kototok_v2_bko3_200k.ktok` | 41.6MB | 同 v2 ベースに JA/口語の Sudachi gold と KO/ZH の whitespace・jieba gold で Aligned BPE-Knockout（1,328 prune + 64,498 graft、モデル内メタデータ記録の適用 gold は 17,536 文）を施した多言語モデル。alive vocab 264,498 |
 | `models/kototok_s3o_bko2_200k.ktok` | 34.2MB | s3 系ベース（817MB コーパス・vocab 200k）に外科的 BKO2 を適用したモデル（Sudachi holdout 送り仮名保持 94.1%、trigram-LM 1.437 bits/byte） |
@@ -364,7 +378,7 @@ tok = Tokenizer.from_file("models/kototok_global_264k_hf/tokenizer.json")
 
 ```bash
 cargo build --release          # バイナリ: target/release/kototok
-cargo test --workspace         # 全テスト（84 件・7 スイート）
+cargo test --workspace         # 全テスト（87 件・7 スイート）
 cargo clippy --workspace --all-targets -- -D warnings
 
 # 学習 → 検査 → エンコード（出力ファイル名や --format で 6 形式を直接読み書き）

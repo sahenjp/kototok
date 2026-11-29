@@ -58,6 +58,8 @@ def load_models(specs: list[str]) -> list[tuple[str, Any, int]]:
                 p, mode = rest.rsplit("@", 1)
                 if mode == "compress":
                     tok = kototok.Tokenizer.load(p, tags=[])
+                elif mode == "strict":
+                    tok = kototok.Tokenizer.load(p, mode="strict")
                 elif mode == "balanced":
                     tok = kototok.Tokenizer.load(p, tags=["ja", "casual", "kozh", "okuri"])
                 else:

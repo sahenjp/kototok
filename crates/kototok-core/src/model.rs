@@ -104,6 +104,9 @@ pub struct ModelMetadata {
     pub pruned_count: usize,
     pub invalid_utf8_learned_tokens: usize,
     pub train_notes: String,
+    /// Enable tagged refinement layers only when a caller selects them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub strict_opt_in: bool,
 }
 
 /// Script composition breakdown across active vocabulary tokens.
@@ -168,13 +171,24 @@ pub struct Model {
 }
 
 impl Model {
+    /// Selects the default segmentation policy declared by the model.
+    pub fn with_default_segmentation(self) -> Self {
+        if self.metadata.strict_opt_in {
+            self.filtered_by_tags(&std::collections::HashSet::new())
+        } else {
+            self
+        }
+    }
+
     /// Merge events inside a `tag_ranges` span whose tag is disabled are
     /// dropped; the produced tokens simply become unreachable (graceful
     /// degradation to smaller pieces). Tagged prunes are dropped when their
     /// provenance tag is disabled. Event indices, `phase2_start_rank`, and
     /// surviving tag ranges are compacted to match the filtered event list.
+    /// Opt-in models also drop the final IDs of disabled grafts.
     pub fn filtered_by_tags(&self, enabled: &std::collections::HashSet<String>) -> Model {
         let mut m = self.clone();
+        m.metadata.strict_opt_in = false;
         let disabled: Vec<&TagRange> = m
             .tag_ranges
             .iter()
@@ -193,6 +207,7 @@ impl Model {
         let mut kept_before = Vec::with_capacity(old_len + 1);
         kept_before.push(0u32);
         let mut new_events = Vec::with_capacity(old_len);
+        let mut disabled_grafts = std::collections::HashSet::new();
         for (i, ev) in m.events.iter().enumerate() {
             let i = i as u32;
             let in_disabled_range = disabled.iter().any(|r| r.start <= i && i < r.end);
@@ -200,6 +215,10 @@ impl Model {
                 matches!(ev, VocabEvent::Prune { target, .. } if disabled_prunes.contains(target));
             if !in_disabled_range && !disabled_prune {
                 new_events.push(ev.clone());
+            } else if self.metadata.strict_opt_in
+                && let VocabEvent::Merge { result, .. } = ev
+            {
+                disabled_grafts.insert(*result);
             }
             kept_before.push(new_events.len() as u32);
         }
@@ -208,6 +227,19 @@ impl Model {
         let phase2_pos = usize::min(old_phase2 as usize, old_len);
         let removed_before_phase2 = (phase2_pos as u32).saturating_sub(kept_before[phase2_pos]);
         m.metadata.phase2_start_rank = old_phase2.saturating_sub(removed_before_phase2);
+        if !disabled_grafts.is_empty() {
+            for event in &new_events {
+                if let VocabEvent::Merge { result, .. } = event {
+                    disabled_grafts.remove(result);
+                }
+            }
+            for token in &mut m.internal_tokens {
+                if disabled_grafts.contains(&token.internal_id) {
+                    token.final_id = None;
+                }
+            }
+            m.metadata.vocab_size = m.vocab_size();
+        }
         m.events = new_events;
         m.tag_ranges = m
             .tag_ranges
@@ -468,6 +500,7 @@ mod tests {
                 pruned_count: 0,
                 invalid_utf8_learned_tokens: 0,
                 train_notes: String::new(),
+                strict_opt_in: false,
             },
             pretok: PreTokenizerConfig::default(),
             special_tokens: vec![],
@@ -517,5 +550,13 @@ mod tests {
             }]
         );
         assert_eq!(filtered.tagged_prunes, vec![(88, "keep-prune".into())]);
+
+        assert_eq!(model.clone().with_default_segmentation(), model);
+        let mut opt_in = model.clone();
+        opt_in.metadata.strict_opt_in = true;
+        assert_eq!(
+            opt_in.with_default_segmentation(),
+            model.filtered_by_tags(&std::collections::HashSet::new())
+        );
     }
 }

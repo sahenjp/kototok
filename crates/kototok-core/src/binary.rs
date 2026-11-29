@@ -104,6 +104,7 @@ mod tests {
                 pruned_count: 0,
                 invalid_utf8_learned_tokens: 0,
                 train_notes: "test".into(),
+                strict_opt_in: false,
             },
             pretok: PreTokenizerConfig::default(),
             special_tokens: vec![("<|eos|>".into(), 999)],
@@ -133,7 +134,8 @@ mod tests {
     fn binary_roundtrip() {
         let dir = std::env::temp_dir();
         let path = dir.join("kototok_test_roundtrip.ktok");
-        let model = toy_model();
+        let mut model = toy_model();
+        model.metadata.strict_opt_in = true;
         model.save_binary(&path).unwrap();
         let loaded = Model::load_auto(&path).unwrap();
         assert_eq!(model, loaded);

@@ -12,6 +12,9 @@ Gold files use the shared schema::
      "okurigana_words": [{"text", "byte_span"}],
      "noun_particles": [{"boundary_byte", ...}]}
 
+Rows can provide explicit ``word_boundaries`` byte offsets in place of
+boundaries derived from ``byte_spans``. The Japanese annotations are optional.
+
 Usage (from eval/)::
 
     python boundary_holdout.py \
@@ -130,19 +133,20 @@ def boundary_metrics(
             pred.add(pos)
         pred = {b for b in pred if 0 < b < len(text_bytes)}
 
-        gold = {
-            span[1] for span in row["byte_spans"][:-1] if 0 < span[1] < len(text_bytes)
-        }
+        boundaries = row.get("word_boundaries")
+        if boundaries is None:
+            boundaries = [span[1] for span in row["byte_spans"][:-1]]
+        gold = {b for b in boundaries if 0 < b < len(text_bytes)}
         tp += len(pred & gold)
         pred_total += len(pred)
         gold_total += len(gold)
 
-        for oku in row["okurigana_words"]:
+        for oku in row.get("okurigana_words", []):
             a, b = oku["byte_span"]
             oku_total += 1
             if not any(a < p < b for p in pred):
                 oku_intact += 1
-        for np_item in row["noun_particles"]:
+        for np_item in row.get("noun_particles", []):
             np_total += 1
             if np_item["boundary_byte"] not in pred:
                 np_overmerged += 1

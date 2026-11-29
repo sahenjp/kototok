@@ -64,8 +64,13 @@ pub struct Tokenizer {
 }
 
 impl Tokenizer {
-    /// Compiles a `Model` into an executable `Tokenizer`.
+    /// Compiles a `Model` using its default segmentation policy.
     pub fn from_model(model: Model) -> Result<Self, KototokError> {
+        Self::from_model_with_all_layers(model.with_default_segmentation())
+    }
+
+    /// Compiles a `Model` with all retained refinement layers enabled.
+    pub fn from_model_with_all_layers(model: Model) -> Result<Self, KototokError> {
         model.validate_final_id_sparsity()?;
         let n_internal = model.internal_tokens.len();
         if n_internal < 256 {
@@ -592,6 +597,7 @@ mod tests {
                 pruned_count: internal.iter().filter(|t| t.final_id.is_none()).count(),
                 invalid_utf8_learned_tokens: 0,
                 train_notes: String::new(),
+                strict_opt_in: false,
             },
             pretok: PreTokenizerConfig::default(),
             special_tokens: vec![],

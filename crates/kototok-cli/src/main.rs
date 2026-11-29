@@ -15,10 +15,11 @@ use kototok_core::{
 };
 
 /// Selectable-segmentation policy: which provenance-tagged graft layers
-/// are active. `strict` (default) keeps every layer; `compress` drops all
-/// tagged grafts; `--tags a,b` enables exactly the listed tags.
+/// are active. `strict` keeps every layer; `compress` drops all tagged
+/// events; `--tags a,b` enables exactly the listed tags.
 #[derive(clap::Args, Clone, Default, Debug)]
 struct PolicyArgs {
+    /// Segmentation policy. If omitted, use the model's default.
     #[arg(long, value_parser = ["strict", "compress"])]
     mode: Option<String>,
     /// Comma-separated graft tags to enable.
@@ -27,7 +28,7 @@ struct PolicyArgs {
 }
 
 impl PolicyArgs {
-    fn apply(&self, model: Model) -> Model {
+    fn apply(&self, mut model: Model) -> Model {
         if self.mode.as_deref() == Some("compress") {
             return model.filtered_by_tags(&std::collections::HashSet::new());
         }
@@ -36,7 +37,12 @@ impl PolicyArgs {
                 t.split(',').map(|s| s.trim().to_string()).collect();
             return model.filtered_by_tags(&set);
         }
-        model
+        if self.mode.as_deref() == Some("strict") {
+            model.metadata.strict_opt_in = false;
+            model
+        } else {
+            model.with_default_segmentation()
+        }
     }
 }
 use kototok_train::{TrainPreset, train};
@@ -255,6 +261,14 @@ enum Command {
         /// destruction that full-boundary pruning caused.
         #[arg(long)]
         prune_oku_edges: bool,
+        /// Treat explicit `word_boundaries` byte offsets in the gold JSONL
+        /// as prune boundaries instead of the legacy noun-particle and
+        /// okurigana boundary sets.
+        #[arg(long, conflicts_with = "prune_oku_edges")]
+        prune_word_boundaries: bool,
+        /// Keep tagged layers disabled unless they are explicitly selected.
+        #[arg(long, requires = "tag")]
+        strict_opt_in: bool,
     },
     /// Time `encode` throughput on an input file using any supported model format.
     Bench {
@@ -497,8 +511,16 @@ fn run() -> Result<(), DynError> {
             format,
             policy,
         } => {
-            let model = policy.apply(Model::load_auto(&model)?);
+            let model = Model::load_auto(&model)?;
             let format = format.unwrap_or_else(|| ModelFormat::infer_from_save_path(&output));
+            let model = if matches!(format, ModelFormat::Ktok | ModelFormat::KototokJson)
+                && policy.mode.is_none()
+                && policy.tags.is_none()
+            {
+                model
+            } else {
+                policy.apply(model)
+            };
             model.save_with_format(&output, format)?;
             println!("exported ({format}) -> {}", output.display());
             Ok(())
@@ -547,17 +569,26 @@ fn run() -> Result<(), DynError> {
             min_graft_freq,
             tag,
             prune_oku_edges,
+            prune_word_boundaries,
+            strict_opt_in,
         } => refine_model(
             &model,
             &gold,
             RefineOutput {
                 path: &output,
                 format,
+                strict_opt_in,
             },
             min_violations,
             min_graft_freq,
             tag,
-            prune_oku_edges,
+            if prune_word_boundaries {
+                RefineBoundaries::Words
+            } else if prune_oku_edges {
+                RefineBoundaries::OkuriganaEdges
+            } else {
+                RefineBoundaries::NounParticles
+            },
         ),
         Command::Bench {
             model,
@@ -644,6 +675,66 @@ fn read_text(input: Option<&Path>, text: Option<String>) -> io::Result<String> {
 struct RefineOutput<'a> {
     path: &'a Path,
     format: Option<ModelFormat>,
+    strict_opt_in: bool,
+}
+
+enum RefineBoundaries {
+    NounParticles,
+    OkuriganaEdges,
+    Words,
+}
+
+fn shift_tag_ranges_for_insertions(tag_ranges: &mut Vec<TagRange>, insertions: &[usize]) {
+    if insertions.is_empty() {
+        return;
+    }
+    let left_shifted = |pos: usize| {
+        pos + insertions
+            .iter()
+            .take_while(|&&insert_at| insert_at <= pos)
+            .count()
+    };
+    let right_shifted = |pos: usize| {
+        pos + insertions
+            .iter()
+            .take_while(|&&insert_at| insert_at < pos)
+            .count()
+    };
+    let mut shifted = Vec::with_capacity(tag_ranges.len());
+    for range in tag_ranges.drain(..) {
+        let start = range.start as usize;
+        let end = range.end as usize;
+        if start >= end {
+            shifted.push(TagRange {
+                start: left_shifted(start) as u32,
+                end: right_shifted(end) as u32,
+                tag: range.tag,
+            });
+            continue;
+        }
+        let mut segment_start = start;
+        for &split_at in insertions
+            .iter()
+            .filter(|&&insert_at| start < insert_at && insert_at < end)
+        {
+            if segment_start < split_at {
+                shifted.push(TagRange {
+                    start: left_shifted(segment_start) as u32,
+                    end: right_shifted(split_at) as u32,
+                    tag: range.tag.clone(),
+                });
+            }
+            segment_start = split_at;
+        }
+        if segment_start < end {
+            shifted.push(TagRange {
+                start: left_shifted(segment_start) as u32,
+                end: right_shifted(end) as u32,
+                tag: range.tag,
+            });
+        }
+    }
+    *tag_ranges = shifted;
 }
 
 /// Boundary-aligned bidirectional merge surgery (Aligned BPE-Knockout).
@@ -662,10 +753,10 @@ fn refine_model(
     min_violations: usize,
     min_graft_freq: usize,
     tag: Option<String>,
-    prune_oku_edges: bool,
+    boundaries: RefineBoundaries,
 ) -> Result<(), DynError> {
     let mut model = Model::load_auto(model_path)?;
-    let tok = Tokenizer::from_model(model.clone())?;
+    let tok = Tokenizer::from_model_with_all_layers(model.clone())?;
 
     let mut fid_to_internal = std::collections::HashMap::new();
     for t in &model.internal_tokens {
@@ -685,6 +776,17 @@ fn refine_model(
             internal_to_merge.insert(*result, (i, *left, *right));
         }
     }
+    let existing_prune_targets: std::collections::HashSet<u32> = model
+        .events
+        .iter()
+        .filter_map(|ev| {
+            if let VocabEvent::Prune { target, .. } = ev {
+                Some(*target)
+            } else {
+                None
+            }
+        })
+        .collect();
 
     // internal_id -> (occurrences, violations)
     let mut stats: std::collections::HashMap<u32, (usize, usize)> =
@@ -723,19 +825,33 @@ fn refine_model(
             })
             .unwrap_or_default();
 
-        // Violations = predicted pieces covering a noun+particle boundary
-        // (linguistically meaningful over-merge). Using ALL gold boundaries
-        // would also prune harmless compound merges and ASCII superwords,
-        // destroying compression — np boundaries are the surgical target.
-        let mut gbounds: Vec<usize> = v["noun_particles"]
-            .as_array()
-            .map(|nps| {
-                nps.iter()
-                    .filter_map(|n| n["boundary_byte"].as_u64().map(|b| b as usize))
-                    .collect()
-            })
-            .unwrap_or_default();
-        if prune_oku_edges && let Some(okus) = v["okurigana_words"].as_array() {
+        // Violations = predicted pieces covering a linguistically meaningful
+        // over-merge boundary. The legacy policy uses noun+particle boundaries
+        // (plus optional okurigana word edges); `--prune-word-boundaries`
+        // switches to the explicit multilingual byte offsets in the JSONL.
+        let mut gbounds: Vec<usize> = if matches!(boundaries, RefineBoundaries::Words) {
+            v["word_boundaries"]
+                .as_array()
+                .map(|bounds| {
+                    bounds
+                        .iter()
+                        .filter_map(|b| b.as_u64().map(|b| b as usize))
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            v["noun_particles"]
+                .as_array()
+                .map(|nps| {
+                    nps.iter()
+                        .filter_map(|n| n["boundary_byte"].as_u64().map(|b| b as usize))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        if matches!(boundaries, RefineBoundaries::OkuriganaEdges)
+            && let Some(okus) = v["okurigana_words"].as_array()
+        {
             for o in okus {
                 if let Some(sp) = o["byte_span"].as_array()
                     && let (Some(a), Some(b)) = (sp[0].as_u64(), sp[1].as_u64())
@@ -800,23 +916,17 @@ fn refine_model(
     }
 
     let mut inserts: Vec<(usize, VocabEvent)> = Vec::new();
-    for (&iid, &(occ, viol)) in &stats {
-        if viol < min_violations {
+    for (&iid, &(_, viol)) in &stats {
+        if viol < min_violations || existing_prune_targets.contains(&iid) {
             continue;
         }
-        // For oku-edge pruning, only chronic boundary crossers are
-        // pruned: a merge that violates in >=50% of its occurrences is a
-        // bad merge; one that does so rarely is a good merge with an
-        // occasional collision and must stay for compression.
-        let _ = occ;
         let Some(&(rank, left, right)) = internal_to_merge.get(&iid) else {
             continue;
         };
         let child_alive = |id: u32| {
             model
                 .internal_tokens
-                .iter()
-                .find(|t| t.internal_id == id)
+                .get(id as usize)
                 .and_then(|t| t.final_id)
                 .is_some()
         };
@@ -831,7 +941,17 @@ fn refine_model(
             },
         ));
     }
-    inserts.sort_by_key(|(idx, _)| std::cmp::Reverse(*idx));
+    inserts.sort_by(|(a_idx, a_ev), (b_idx, b_ev)| {
+        let target = |ev: &VocabEvent| match ev {
+            VocabEvent::Prune { target, .. } => *target,
+            VocabEvent::Merge { result, .. } => *result,
+        };
+        b_idx
+            .cmp(a_idx)
+            .then_with(|| target(a_ev).cmp(&target(b_ev)))
+    });
+    let mut insertion_positions: Vec<usize> = inserts.iter().map(|(idx, _)| *idx).collect();
+    insertion_positions.sort_unstable();
 
     let pruned_targets: std::collections::HashSet<u32> = inserts
         .iter()
@@ -845,7 +965,10 @@ fn refine_model(
         .collect();
 
     let phase2 = model.metadata.phase2_start_rank as usize;
-    let before_phase2 = inserts.iter().filter(|(idx, _)| *idx <= phase2).count();
+    let before_phase2 = insertion_positions
+        .iter()
+        .filter(|&&idx| idx <= phase2)
+        .count();
     let n_pruned = inserts.len();
     // Prunes are rank-sensitive: always insert mid-list at rank+1 so
     // dependent merges cannot consume the target first. Tagged passes
@@ -853,7 +976,12 @@ fn refine_model(
     // layer stays toggleable without moving the events.
     if let Some(t) = &tag {
         for (_, ev) in &inserts {
-            if let VocabEvent::Prune { target, .. } = ev {
+            if let VocabEvent::Prune { target, .. } = ev
+                && !model
+                    .tagged_prunes
+                    .iter()
+                    .any(|(existing, existing_tag)| existing == target && existing_tag == t)
+            {
                 model.tagged_prunes.push((*target, t.clone()));
             }
         }
@@ -861,12 +989,7 @@ fn refine_model(
     for (idx, ev) in inserts {
         model.events.insert(idx, ev);
     }
-    if n_pruned > 0 {
-        for r in &mut model.tag_ranges {
-            r.start += n_pruned as u32;
-            r.end += n_pruned as u32;
-        }
-    }
+    shift_tag_ranges_for_insertions(&mut model.tag_ranges, &insertion_positions);
     model.metadata.phase2_start_rank += before_phase2 as u32;
     model.metadata.pruned_count += n_pruned;
     let graft_start = model.events.len() as u32;
@@ -895,15 +1018,26 @@ fn refine_model(
         .map_or(0, |m| m + 1);
     // Flatten word -> [(freq, chain)] sorted by frequency, capped at
     // MAX_CHAINS distinct split patterns per word.
-    let mut graft_list: Vec<(usize, Vec<u32>)> = Vec::new();
-    for (_bytes, chains) in graft_map {
+    let mut graft_list: Vec<(usize, Vec<u8>, Vec<u32>)> = Vec::new();
+    for (bytes, chains) in graft_map {
         let mut cs: Vec<(usize, Vec<u32>)> = chains.into_iter().map(|(c, f)| (f, c)).collect();
-        cs.sort_by_key(|(f, _)| std::cmp::Reverse(*f));
-        graft_list.extend(cs.into_iter().take(MAX_CHAINS));
+        cs.sort_by(|(a_freq, a_chain), (b_freq, b_chain)| {
+            b_freq.cmp(a_freq).then_with(|| a_chain.cmp(b_chain))
+        });
+        graft_list.extend(
+            cs.into_iter()
+                .take(MAX_CHAINS)
+                .map(|(freq, chain)| (freq, bytes.clone(), chain)),
+        );
     }
-    graft_list.sort_by_key(|(f, _)| std::cmp::Reverse(*f));
+    graft_list.sort_by(|(a_freq, a_bytes, a_chain), (b_freq, b_bytes, b_chain)| {
+        b_freq
+            .cmp(a_freq)
+            .then_with(|| a_bytes.cmp(b_bytes))
+            .then_with(|| a_chain.cmp(b_chain))
+    });
     let mut n_grafts = 0usize;
-    for (freq, chain) in graft_list {
+    for (freq, _bytes, chain) in graft_list {
         if freq < min_graft_freq || chain.len() < 2 {
             continue;
         }
@@ -952,6 +1086,7 @@ fn refine_model(
         }
     }
     model.metadata.vocab_size = next_fid as usize;
+    model.metadata.strict_opt_in |= output.strict_opt_in;
 
     model.metadata.name = format!("{}-refined", model.metadata.name);
     model.metadata.train_notes =
