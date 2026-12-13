@@ -1,0 +1,11 @@
+loaded models/kototok_global_264k.ktok in 0.141s
+model: models/kototok_global_264k.ktok
+active_vocab: 264498
+total_internal_tokens: 267161
+invalid_utf8_learned_tokens: 0
+pruned_tokens: 2663
+jnli: rows=4868 chars=110543 ids=53413 chars_per_token=2.069590 roundtrip_failures=0 encode_errors=0 max_row_chars=69 max_row_ids=36
+jsts: rows=2914 chars=67518 ids=32335 chars_per_token=2.088078 roundtrip_failures=0 encode_errors=0 max_row_chars=79 max_row_ids=41
+combined: rows=7782 chars=178061 ids=85748 chars_per_token=2.076562 roundtrip_failures=0 encode_errors=0 max_row_chars=79 max_row_ids=41
+prose_single_document: rows=1 chars=136130 ids=69080 chars_per_token=1.970614 roundtrip_failures=0 encode_errors=0 max_row_chars=136130 max_row_ids=69080
+elapsed_secs: 0.211

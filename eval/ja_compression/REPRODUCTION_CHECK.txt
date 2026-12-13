@@ -1,0 +1,22 @@
+Unpackaged training outputs before the DPT1 index was added
+retrain_command_rc: 0
+retrain_elapsed_secs: 15
+first_sha256: ca688df7896a2efe521f2d606129ce40b57fbdf5db2fd42f17b2e9f25b7adc68
+repeat_sha256: ca688df7896a2efe521f2d606129ce40b57fbdf5db2fd42f17b2e9f25b7adc68
+combined: rows=7782 chars=178061 ids=63816 chars_per_token=2.790225 roundtrip_failures=0 encode_errors=0 max_row_chars=79 max_row_ids=31
+
+Packaged model before the DPT1 index was added
+rebuild_script: eval/ja_compression/train_kototok_ja_dp262k.sh
+build_environment: clean CARGO_TARGET_DIR
+rebuilt_sha256: 8176e9e05a306c87697eeee1ac2a55e800b4f1b840740533f2c7b32dfd65e6ab
+reference_model: models/kototok_ja_dp262k.ktok2
+reference_sha256: 8176e9e05a306c87697eeee1ac2a55e800b4f1b840740533f2c7b32dfd65e6ab
+cmp_rc: 0
+
+Distributed model with the DPT1 index
+rebuild_script: eval/ja_compression/train_kototok_ja_dp262k.sh
+unpackaged_sha256: 78c7fd24de8779e92d76d8e41b73d2d042eb0ee18294a23581eadd7c9319db27
+rebuilt_sha256: 14aa316ebd3abfdebdef2b7786f9fb3a0dd12a4ff90518a30792a5a41943bc42
+reference_model: models/kototok_ja_dp262k.ktok2
+reference_sha256: 14aa316ebd3abfdebdef2b7786f9fb3a0dd12a4ff90518a30792a5a41943bc42
+cmp_rc: 0

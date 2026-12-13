@@ -272,6 +272,7 @@ impl Trainer {
             events: self.events.clone(),
             tag_ranges: Vec::new(),
             tagged_prunes: Vec::new(),
+            dp_cache: Default::default(),
         };
         let tok = Tokenizer::from_model(model)?;
         let mut used = vec![false; table.len()];
@@ -1000,7 +1001,7 @@ impl Trainer {
         self.expand_alive(pr, &mut split);
         self.events.push(VocabEvent::Prune {
             target,
-            split_into: split.clone(),
+            split_into: split.clone().into_boxed_slice(),
         });
         self.alive[target as usize] = false;
         self.alive_vocab_count -= 1;
@@ -1123,6 +1124,7 @@ impl Trainer {
             events: self.events,
             tag_ranges: Vec::new(),
             tagged_prunes: Vec::new(),
+            dp_cache: Default::default(),
         };
         let audit = model.audit_utf8_validity();
         model.metadata.vocab_size = audit.alive_vocab_size;

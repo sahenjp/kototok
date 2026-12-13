@@ -8,10 +8,10 @@ use std::str::FromStr;
 use std::time::Instant;
 
 use clap::{Parser, Subcommand};
-use rayon::prelude::*;
 
 use kototok_core::{
-    InternalToken, KototokError, Model, ModelFormat, TagRange, TokenKind, Tokenizer, VocabEvent,
+    EncodeMode, InternalToken, KototokError, Model, ModelFormat, TagRange, TokenKind, Tokenizer,
+    VocabEvent,
 };
 
 /// Selectable-segmentation policy: which provenance-tagged graft layers
@@ -45,6 +45,41 @@ impl PolicyArgs {
         }
     }
 }
+
+/// `--mode` value that selects the exact minimum-token DP encoder instead of a
+/// vocabulary segmentation policy.
+const MODE_DP: &str = "dp";
+
+/// `--mode`/`--tags` for commands that actually encode text: the segmentation
+/// policies plus the `dp` encoder mode, which only makes sense while encoding.
+#[derive(clap::Args, Clone, Default, Debug)]
+struct EncodePolicyArgs {
+    /// Segmentation policy (`strict`, `compress`) or encoder (`dp`, exact
+    /// minimum-token DP; never more tokens than the default BPE replay).
+    #[arg(long, value_parser = ["strict", "compress", MODE_DP])]
+    mode: Option<String>,
+    /// Comma-separated graft tags to enable.
+    #[arg(long)]
+    tags: Option<String>,
+}
+
+impl EncodePolicyArgs {
+    /// The model-level segmentation policy; `dp` leaves segmentation default.
+    fn policy(&self) -> PolicyArgs {
+        PolicyArgs {
+            mode: self.mode.clone().filter(|m| m != MODE_DP),
+            tags: self.tags.clone(),
+        }
+    }
+
+    fn encode_mode(&self) -> EncodeMode {
+        if self.mode.as_deref() == Some(MODE_DP) {
+            EncodeMode::MinTokenDp
+        } else {
+            EncodeMode::Bpe
+        }
+    }
+}
 use kototok_train::{TrainPreset, train};
 
 #[derive(Parser)]
@@ -68,7 +103,7 @@ enum Command {
         /// Optional kototok JSON export of the model.
         #[arg(long)]
         json_out: Option<PathBuf>,
-        /// Explicit output format (`ktok`, `json`, `hf`, `hf-dir`, `tiktoken`, `bpe`).
+        /// Explicit output format (`ktok`, `ktok-v2`, `json`, `hf`, `hf-dir`, `tiktoken`, `bpe`).
         #[arg(long, value_parser = parse_format)]
         format: Option<ModelFormat>,
         /// Maximum vocabulary size.
@@ -175,7 +210,7 @@ enum Command {
         #[arg(long)]
         json: bool,
         #[command(flatten)]
-        policy: PolicyArgs,
+        policy: EncodePolicyArgs,
     },
     /// Decode comma-separated final token ids using any supported model format.
     Decode {
@@ -205,7 +240,7 @@ enum Command {
         /// Output file or directory.
         #[arg(long)]
         output: PathBuf,
-        /// Explicit output format (`ktok`, `json`, `hf`, `hf-dir`, `tiktoken`, `bpe`).
+        /// Explicit output format (`ktok`, `ktok-v2`, `json`, `hf`, `hf-dir`, `tiktoken`, `bpe`).
         #[arg(long, value_parser = parse_format)]
         format: Option<ModelFormat>,
         #[command(flatten)]
@@ -241,7 +276,7 @@ enum Command {
         /// Output refined model path (`.ktok`, `tokenizer.json`, `.tiktoken`, `.json`, or a format directory).
         #[arg(long)]
         output: PathBuf,
-        /// Explicit output format (`ktok`, `json`, `hf`, `hf-dir`, `tiktoken`, `bpe`).
+        /// Explicit output format (`ktok`, `ktok-v2`, `json`, `hf`, `hf-dir`, `tiktoken`, `bpe`).
         #[arg(long, value_parser = parse_format)]
         format: Option<ModelFormat>,
         /// Minimum boundary violations before pruning a merge.
@@ -286,7 +321,7 @@ enum Command {
         #[arg(long)]
         json: bool,
         #[command(flatten)]
-        policy: PolicyArgs,
+        policy: EncodePolicyArgs,
     },
 }
 
@@ -460,10 +495,11 @@ fn run() -> Result<(), DynError> {
             json,
             policy,
         } => {
-            let tok = load_tokenizer_policy(&model, &policy)?;
+            let mode = policy.encode_mode();
+            let tok = load_tokenizer_for(&model, &policy)?;
             let text = read_text(input.as_deref(), text)?;
             if json {
-                let spans = tok.encode_with_offsets(&text)?;
+                let spans = tok.encode_with_offsets_mode(&text, mode)?;
                 let ids: Vec<u32> = spans.iter().map(|s| s.0).collect();
                 let byte_lens: Vec<usize> = spans.iter().map(|s| s.2 - s.1).collect();
                 let mut pieces = Vec::with_capacity(ids.len());
@@ -482,10 +518,14 @@ fn run() -> Result<(), DynError> {
                     })
                 );
             } else if pieces {
-                println!("{}", tok.tokenize_pieces(&text)?.join("|"));
+                println!("{}", tok.tokenize_pieces_mode(&text, mode)?.join("|"));
             } else {
                 let _ = ids; // `--ids` is the default human output.
-                let out: Vec<String> = tok.encode(&text)?.iter().map(u32::to_string).collect();
+                let out: Vec<String> = tok
+                    .encode_with_mode(&text, mode)?
+                    .iter()
+                    .map(u32::to_string)
+                    .collect();
                 println!("{}", out.join(" "));
             }
             Ok(())
@@ -513,8 +553,10 @@ fn run() -> Result<(), DynError> {
         } => {
             let model = Model::load_auto(&model)?;
             let format = format.unwrap_or_else(|| ModelFormat::infer_from_save_path(&output));
-            let model = if matches!(format, ModelFormat::Ktok | ModelFormat::KototokJson)
-                && policy.mode.is_none()
+            let model = if matches!(
+                format,
+                ModelFormat::Ktok | ModelFormat::KtokV2 | ModelFormat::KototokJson
+            ) && policy.mode.is_none()
                 && policy.tags.is_none()
             {
                 model
@@ -604,35 +646,49 @@ fn run() -> Result<(), DynError> {
                     .build_global()
                     .ok();
             }
-            let tok = load_tokenizer_policy(&model, &policy)?;
+            let mode = policy.encode_mode();
+            let tok = load_tokenizer_for(&model, &policy)?;
             let text = fs::read_to_string(&input)?;
 
             // Warmup (also produces the reference token count).
-            let tokens = tok.encode(&text)?.len();
+            let tokens = tok.encode_with_mode(&text, mode)?.len();
 
+            let iters = iters.max(1);
             let start = Instant::now();
             if threads > 1 {
                 let blocks = line_blocks(&text, threads * 8);
-                for _ in 0..iters.max(1) {
-                    let lens: Vec<usize> = blocks
-                        .par_iter()
-                        .map(|b| tok.encode(b).map(|v| v.len()))
-                        .collect::<Result<_, KototokError>>()?;
-                    std::hint::black_box(lens);
-                }
+                std::thread::scope(|scope| -> Result<(), KototokError> {
+                    let mut workers = Vec::with_capacity(threads);
+                    for worker in 0..threads {
+                        let blocks = &blocks;
+                        let tok = &tok;
+                        workers.push(scope.spawn(move || -> Result<(), KototokError> {
+                            for _ in 0..iters {
+                                for idx in (worker..blocks.len()).step_by(threads) {
+                                    std::hint::black_box(tok.encode_with_mode(blocks[idx], mode)?);
+                                }
+                            }
+                            Ok(())
+                        }));
+                    }
+                    for worker in workers {
+                        worker.join().expect("bench worker panicked")?;
+                    }
+                    Ok(())
+                })?;
             } else {
-                for _ in 0..iters.max(1) {
-                    std::hint::black_box(tok.encode(&text)?);
+                for _ in 0..iters {
+                    std::hint::black_box(tok.encode_with_mode(&text, mode)?);
                 }
             }
             let total_secs = start.elapsed().as_secs_f64();
-            let iters = iters.max(1);
             let mb_per_sec = text.len() as f64 * iters as f64 / total_secs / 1e6;
             let tokens_per_sec = tokens as f64 * iters as f64 / total_secs;
             if json {
                 println!(
                     "{}",
                     serde_json::json!({
+                        "mode": mode.as_str(),
                         "threads": threads,
                         "bytes": text.len(),
                         "tokens": tokens,
@@ -643,9 +699,18 @@ fn run() -> Result<(), DynError> {
                     })
                 );
             } else {
+                println!("mode: {}", mode.as_str());
                 println!("threads: {threads}");
                 println!("bytes: {}", text.len());
                 println!("tokens: {tokens}");
+                println!(
+                    "bytes_per_token: {:.4}",
+                    if tokens == 0 {
+                        0.0
+                    } else {
+                        text.len() as f64 / tokens as f64
+                    }
+                );
                 println!("iters: {iters}");
                 println!("total_secs: {total_secs:.4}");
                 println!("mb_per_sec: {mb_per_sec:.2}");
@@ -658,6 +723,10 @@ fn run() -> Result<(), DynError> {
 
 fn load_tokenizer_policy(path: &Path, policy: &PolicyArgs) -> Result<Tokenizer, KototokError> {
     Tokenizer::from_model(policy.apply(Model::load_auto(path)?))
+}
+
+fn load_tokenizer_for(path: &Path, policy: &EncodePolicyArgs) -> Result<Tokenizer, KototokError> {
+    load_tokenizer_policy(path, &policy.policy())
 }
 
 fn read_text(input: Option<&Path>, text: Option<String>) -> io::Result<String> {
@@ -937,7 +1006,7 @@ fn refine_model(
             rank + 1,
             VocabEvent::Prune {
                 target: iid,
-                split_into: vec![left, right],
+                split_into: vec![left, right].into_boxed_slice(),
             },
         ));
     }
@@ -1057,7 +1126,7 @@ fn refine_model(
             .concat();
             model.internal_tokens.push(InternalToken {
                 internal_id: next_iid,
-                bytes,
+                bytes: bytes.into(),
                 kind: TokenKind::MergedPhase2,
                 // Real final_id: a partial chain may surface this token in
                 // other contexts, and emitting it must be legal.

@@ -7,7 +7,7 @@ fn bench_model() -> Model {
     let mut internal: Vec<InternalToken> = (0..256u32)
         .map(|b| InternalToken {
             internal_id: b,
-            bytes: vec![b as u8],
+            bytes: kototok_core::model::token_bytes(&[b as u8]),
             kind: if b < 128 {
                 TokenKind::Ascii
             } else {
@@ -25,7 +25,7 @@ fn bench_model() -> Model {
     for (i, s) in atomics.iter().enumerate() {
         internal.push(InternalToken {
             internal_id: 256 + i as u32,
-            bytes: s.as_bytes().to_vec(),
+            bytes: kototok_core::model::token_bytes(s.as_bytes()),
             kind: TokenKind::AtomicChar,
             final_id: Some(256 + i as u32),
         });
@@ -33,7 +33,7 @@ fn bench_model() -> Model {
     let next = 256 + atomics.len() as u32;
     internal.push(InternalToken {
         internal_id: next,
-        bytes: "あい".as_bytes().to_vec(),
+        bytes: kototok_core::model::token_bytes("あい".as_bytes()),
         kind: TokenKind::MergedPhase1,
         final_id: Some(next),
     });
@@ -60,6 +60,7 @@ fn bench_model() -> Model {
         }],
         tag_ranges: vec![],
         tagged_prunes: vec![],
+        dp_cache: Default::default(),
     }
 }
 

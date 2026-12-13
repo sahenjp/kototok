@@ -1,0 +1,6 @@
+train_command_rc: 0
+train_elapsed_secs: 14.717
+train_child_max_rss_kb: 729232
+train_child_max_rss_mib: 712.1
+ca688df7896a2efe521f2d606129ce40b57fbdf5db2fd42f17b2e9f25b7adc68  target/ja-worker/kototok_ja_dp262k_memcheck.ktok2
+ca688df7896a2efe521f2d606129ce40b57fbdf5db2fd42f17b2e9f25b7adc68  target/ja-worker/kototok_ja_dp262k_scratch.ktok2

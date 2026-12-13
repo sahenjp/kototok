@@ -22,7 +22,7 @@ struct PyTokenizer {
 
 #[pymethods]
 impl PyTokenizer {
-    /// Load a `.ktok`, HF `tokenizer.json`/directory, `.tiktoken`, `vocab.json`+`merges.txt` directory, or kototok `.json` model.
+    /// Load a `.ktok`/`.ktok2`, HF `tokenizer.json`/directory, `.tiktoken`, `vocab.json`+`merges.txt` directory, or kototok `.json` model.
     /// Use `mode="strict"` for all refinement layers or `mode="compress"` for none.
     #[staticmethod]
     #[pyo3(signature = (path, tags = None, *, mode = None))]
@@ -99,7 +99,8 @@ impl PyTokenizer {
 
     /// Save the model, inferring the format from `path` unless `format` is given.
     ///
-    /// Supported formats: `ktok`, `json`, `hf`, `hf-dir`, `tiktoken`, `bpe`.
+    /// Supported formats: `ktok`, `ktok-v2`, `json`, `hf`, `hf-dir`, `tiktoken`, `bpe`.
+    /// Without `format`, a `.ktok2` path is saved as `ktok-v2`.
     #[pyo3(signature = (path, format = None))]
     fn save(&self, path: &str, format: Option<&str>) -> PyResult<()> {
         if let Some(format) = format {
@@ -207,7 +208,7 @@ fn detect_format(path: &str) -> PyResult<String> {
 /// List the supported model format names.
 #[pyfunction]
 fn formats() -> Vec<&'static str> {
-    vec!["ktok", "json", "hf", "hf-dir", "tiktoken", "bpe"]
+    vec!["ktok", "ktok-v2", "json", "hf", "hf-dir", "tiktoken", "bpe"]
 }
 
 /// Python module entry point.

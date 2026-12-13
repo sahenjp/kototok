@@ -1,0 +1,13 @@
+input: target/ja-worker/jpn_Jpan.filtered.txt
+output: target/ja-worker/jpn_Jpan.refiltered.check.txt
+blocklist_files: 3
+blocklist_rows_total_no_dedup: 9395
+blocklist_rows_nonempty_unique: 6573
+blocklist_rows_empty: 4
+blocklist_rows_duplicate: 2818
+automaton_nodes: 644422
+lines_in: 862364
+lines_out: 862364
+lines_dropped_exact_overlap: 0
+bytes_in_exact: 110453142
+bytes_out_exact: 110453142

@@ -11,31 +11,247 @@ use std::cell::RefCell;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
-use crate::decode as dec;
+use crate::decode::{self as dec, FinalByteTable};
+use crate::dp::ByteTrie;
 use crate::model::{ByteMode, KototokError, Model, TokenKind, VocabEvent};
-use crate::pretok::pretokenize_into;
+use crate::pretok::{PreToken, pretokenize_into};
 
 const NIL: usize = usize::MAX;
 const KIND_MERGE: u8 = 0;
 const KIND_PRUNE: u8 = 1;
 const PHASE1_CACHE_CAP: usize = 32_768;
 const PHASE1_CACHE_MAX_CHUNK: usize = 128;
+const PHASE2_CACHE_CAP: usize = 32_768;
+const PHASE2_CACHE_MAX_IDS: usize = 256;
+/// Upper bound on per-call pre-reserved spans/tokens (4 MiB worth).
+const RESERVE_CAP: usize = 1 << 20;
 
 static NEXT_UID: AtomicU64 = AtomicU64::new(1);
 
 /// Phase-1 result cache: tokenizer uid -> (chunk bytes -> internal ids).
-type Phase1Cache = FxHashMap<u64, FxHashMap<Box<[u8]>, SmallVec<[u32; 8]>>>;
+///
+/// Keys are inline `SmallVec`s rather than boxed slices: pre-token chunks are
+/// short, so fills stay off the heap. Keys longer than the inline capacity are
+/// still correct, they just allocate.
+type Phase1Key = SmallVec<[u8; 16]>;
+type Phase2Key = SmallVec<[u32; 12]>;
+type Phase1Cache = FxHashMap<u64, FxHashMap<Phase1Key, SmallVec<[u32; 8]>>>;
+type Phase2Cache = FxHashMap<u64, FxHashMap<Phase2Key, SmallVec<[u32; 8]>>>;
 
 thread_local! {
     /// Per-thread Phase-1 chunk cache, namespaced by `Tokenizer::uid`.
     static PHASE1_CACHE: RefCell<Phase1Cache> = RefCell::new(FxHashMap::default());
+    static PHASE2_CACHE: RefCell<Phase2Cache> = RefCell::new(FxHashMap::default());
 }
 
 type Heap = BinaryHeap<Reverse<(u32, usize, u8, usize)>>;
+
+const EMPTY_MERGE_KEY: u64 = u64::MAX;
+
+/// Encoder algorithm selection.
+///
+/// `Bpe` is the trained merge/prune event replay and the default everywhere.
+/// `MinTokenDp` is the optional exact minimum-token tiling over the same alive
+/// final vocabulary (CLI `--mode dp`): it never emits more tokens than `Bpe`
+/// and stays lossless, but it is slower because it searches a byte trie at
+/// every input position.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum EncodeMode {
+    /// Chronological merge-event replay (default).
+    #[default]
+    Bpe,
+    /// Exact minimum-token dynamic programming over the final vocabulary.
+    MinTokenDp,
+}
+
+impl EncodeMode {
+    /// CLI / logging name.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            EncodeMode::Bpe => "bpe",
+            EncodeMode::MinTokenDp => "dp",
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct MergeSlot {
+    key: u64,
+    rank_result: u64,
+}
+
+#[derive(Clone, Copy)]
+struct MergeItem {
+    left: u32,
+    right: u32,
+    rank: u32,
+    result: u32,
+}
+
+struct MergeShardTable {
+    slots: Vec<MergeSlot>,
+    mask: usize,
+}
+
+impl MergeShardTable {
+    fn with_entries(capacity_hint: usize) -> Self {
+        let capacity = (capacity_hint.max(16) * 3 / 2).next_power_of_two();
+        Self {
+            slots: vec![
+                MergeSlot {
+                    key: EMPTY_MERGE_KEY,
+                    rank_result: 0,
+                };
+                capacity
+            ],
+            mask: capacity - 1,
+        }
+    }
+
+    fn insert(&mut self, key: u64, hash: usize, rank: u32, result: u32) {
+        let mut pos = (hash >> MERGE_SHARD_BITS) & self.mask;
+        loop {
+            let slot = &mut self.slots[pos];
+            if slot.key == EMPTY_MERGE_KEY || slot.key == key {
+                slot.key = key;
+                slot.rank_result = (u64::from(rank) << 32) | u64::from(result);
+                return;
+            }
+            pos = (pos + 1) & self.mask;
+        }
+    }
+}
+
+const MERGE_SHARD_BITS: usize = 3;
+const MERGE_SHARDS: usize = 1 << MERGE_SHARD_BITS;
+
+/// Cache-friendly open-addressed merge table keyed by `(left, right)`.
+/// Merge lookup is the encoder's hottest operation, so unlike a general-purpose
+/// hash map this stores exactly one flat 16-byte slot per probe position. Eight
+/// independent shards also let model compilation populate the table in parallel.
+struct MergeTable {
+    shards: Vec<MergeShardTable>,
+}
+
+impl MergeTable {
+    fn build(buckets: Vec<Vec<MergeItem>>) -> Self {
+        let total: usize = buckets.iter().map(Vec::len).sum();
+        let build_shard = |items: Vec<MergeItem>| {
+            let mut shard = MergeShardTable::with_entries(items.len());
+            for item in items {
+                let key = Self::key(item.left, item.right);
+                shard.insert(key, Self::hash(key), item.rank, item.result);
+            }
+            shard
+        };
+        // For small tables thread launch costs more than the inserts.
+        let shards = if total < 65_536 {
+            buckets.into_iter().map(build_shard).collect()
+        } else {
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = buckets
+                    .into_iter()
+                    .map(|items| scope.spawn(move || build_shard(items)))
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|handle| handle.join().expect("merge table builder panicked"))
+                    .collect()
+            })
+        };
+        Self { shards }
+    }
+
+    #[inline]
+    fn key(left: u32, right: u32) -> u64 {
+        (u64::from(left) << 32) | u64::from(right)
+    }
+
+    #[inline]
+    fn hash(key: u64) -> usize {
+        let mixed = key.wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_right(32);
+        mixed as usize
+    }
+
+    #[inline]
+    fn shard_index_hash(hash: usize) -> usize {
+        hash & (MERGE_SHARDS - 1)
+    }
+
+    #[inline]
+    fn shard_index_key(key: u64) -> usize {
+        Self::shard_index_hash(Self::hash(key))
+    }
+
+    fn buckets(events: usize) -> Vec<Vec<MergeItem>> {
+        // Leave some room for uneven hash distribution between shards.
+        let capacity = events.div_ceil(MERGE_SHARDS);
+        (0..MERGE_SHARDS)
+            .map(|_| Vec::with_capacity(capacity + capacity / 8))
+            .collect()
+    }
+
+    #[inline]
+    fn push_bucket(buckets: &mut [Vec<MergeItem>], left: u32, right: u32, rank: u32, result: u32) {
+        let key = Self::key(left, right);
+        buckets[Self::shard_index_key(key)].push(MergeItem {
+            left,
+            right,
+            rank,
+            result,
+        });
+    }
+
+    #[inline]
+    fn get(&self, left: u32, right: u32) -> Option<(u32, u32)> {
+        let key = Self::key(left, right);
+        let hash = Self::hash(key);
+        let shard = &self.shards[Self::shard_index_hash(hash)];
+        let mut pos = (hash >> MERGE_SHARD_BITS) & shard.mask;
+        loop {
+            let slot = shard.slots[pos];
+            if slot.key == key {
+                let rank = (slot.rank_result >> 32) as u32;
+                let result = slot.rank_result as u32;
+                return Some((rank, result));
+            }
+            if slot.key == EMPTY_MERGE_KEY {
+                return None;
+            }
+            pos = (pos + 1) & shard.mask;
+        }
+    }
+}
+
+struct EngineScratch {
+    nodes: Vec<Node>,
+    heap: Heap,
+}
+
+thread_local! {
+    static ENGINE_SCRATCH: RefCell<EngineScratch> = const {
+        RefCell::new(EngineScratch {
+            nodes: Vec::new(),
+            heap: BinaryHeap::new(),
+        })
+    };
+    static ENCODE_SCRATCH: RefCell<EncodeScratch> = const {
+        RefCell::new(EncodeScratch {
+            pts: Vec::new(),
+            segment: Vec::new(),
+        })
+    };
+}
+
+struct EncodeScratch {
+    pts: Vec<PreToken>,
+    segment: Vec<u32>,
+}
 
 #[derive(Clone, Copy)]
 struct Node {
@@ -46,39 +262,33 @@ struct Node {
     alive: bool,
 }
 
-/// A compiled `kototok` tokenizer. Cheap to share: it is `Send + Sync` and
-/// keeps no mutable state, so `&Tokenizer` is safe across Rayon threads.
-pub struct Tokenizer {
-    model: Model,
+struct TokenIndex {
     char_to_id: FxHashMap<char, u32>,
-    /// (left, right) -> (rank, result) for `VocabEvent::Merge`.
-    pair_to_merge: FxHashMap<(u32, u32), (u32, u32)>,
-    /// internal_id -> (rank, split_into) for `VocabEvent::Prune`.
-    prune_table: Vec<Option<(u32, Vec<u32>)>>,
     internal_to_final: Vec<Option<u32>>,
-    final_to_bytes: Vec<Vec<u8>>,
-    phase2_start_rank: u32,
-    has_phase2: bool,
-    has_prunes: bool,
-    uid: u64,
+    final_to_internal: Vec<usize>,
 }
 
-impl Tokenizer {
-    /// Compiles a `Model` using its default segmentation policy.
-    pub fn from_model(model: Model) -> Result<Self, KototokError> {
-        Self::from_model_with_all_layers(model.with_default_segmentation())
-    }
-
-    /// Compiles a `Model` with all retained refinement layers enabled.
-    pub fn from_model_with_all_layers(model: Model) -> Result<Self, KototokError> {
-        model.validate_final_id_sparsity()?;
+impl TokenIndex {
+    fn build(model: &Model) -> Result<Self, KototokError> {
         let n_internal = model.internal_tokens.len();
         if n_internal < 256 {
             return Err(KototokError::InvalidFormat(
                 "internal token table must contain at least 256 byte-level entries".into(),
             ));
         }
+        let mut internal_to_final = Vec::with_capacity(n_internal);
+        let mut slots = 0;
+        let mut alive_count = 0;
+        let mut total_bytes = 0;
+        let mut atomic_count = 0;
         for (idx, tok) in model.internal_tokens.iter().enumerate() {
+            atomic_count += usize::from(tok.kind == TokenKind::AtomicChar);
+            internal_to_final.push(tok.final_id);
+            if let Some(id) = tok.final_id {
+                slots = slots.max(u64::from(id) + 1);
+                alive_count += 1;
+                total_bytes += tok.bytes.len() as u64;
+            }
             if tok.internal_id as usize != idx {
                 return Err(KototokError::InvalidFormat(format!(
                     "internal token table index {idx} has mismatched internal_id {}",
@@ -87,40 +297,78 @@ impl Tokenizer {
             }
         }
         for (b, tok) in model.internal_tokens.iter().enumerate().take(256) {
-            if tok.bytes != [b as u8] {
+            if tok.bytes.as_slice() != [b as u8] {
                 return Err(KototokError::InvalidFormat(format!(
                     "byte-level entry {b} does not map to its raw byte"
                 )));
             }
         }
 
-        let mut char_to_id = FxHashMap::default();
-        for tok in &model.internal_tokens {
-            if tok.kind == TokenKind::AtomicChar {
-                let s = std::str::from_utf8(&tok.bytes).map_err(|_| {
-                    KototokError::InvalidFormat(format!(
-                        "AtomicChar {} has invalid UTF-8 bytes",
+        Model::check_final_id_range(alive_count, slots)?;
+        // Preserve the original decode table's 32-bit byte limit.
+        if total_bytes > u64::from(u32::MAX) {
+            return Err(KototokError::InvalidFormat(
+                "final token byte arena exceeds u32 offsets".into(),
+            ));
+        }
+        let mut final_to_internal = vec![usize::MAX; slots as usize];
+        for (idx, id) in internal_to_final.iter().enumerate() {
+            if let Some(id) = id {
+                final_to_internal[*id as usize] = idx;
+            }
+        }
+
+        let mut char_to_id = FxHashMap::with_capacity_and_hasher(atomic_count, Default::default());
+        for tok in model
+            .internal_tokens
+            .iter()
+            .filter(|tok| tok.kind == TokenKind::AtomicChar)
+            .take(atomic_count)
+        {
+            let s = std::str::from_utf8(&tok.bytes).map_err(|_| {
+                KototokError::InvalidFormat(format!(
+                    "AtomicChar {} has invalid UTF-8 bytes",
+                    tok.internal_id
+                ))
+            })?;
+            let mut chars = s.chars();
+            match (chars.next(), chars.next()) {
+                (Some(ch), None) => {
+                    char_to_id.insert(ch, tok.internal_id);
+                }
+                _ => {
+                    return Err(KototokError::InvalidFormat(format!(
+                        "AtomicChar {} is not exactly one character",
                         tok.internal_id
-                    ))
-                })?;
-                let mut chars = s.chars();
-                match (chars.next(), chars.next()) {
-                    (Some(ch), None) => {
-                        char_to_id.insert(ch, tok.internal_id);
-                    }
-                    _ => {
-                        return Err(KototokError::InvalidFormat(format!(
-                            "AtomicChar {} is not exactly one character",
-                            tok.internal_id
-                        )));
-                    }
+                    )));
                 }
             }
         }
 
-        let mut pair_to_merge = FxHashMap::default();
-        let mut prune_table: Vec<Option<(u32, Vec<u32>)>> = vec![None; n_internal];
-        let mut has_prunes = false;
+        Ok(Self {
+            char_to_id,
+            internal_to_final,
+            final_to_internal,
+        })
+    }
+}
+
+struct EventIndex {
+    merge_phase1: MergeTable,
+    merge_phase2: MergeTable,
+    prune_index: Vec<u32>,
+    prune_entries: Vec<(u32, Box<[u32]>)>,
+}
+
+impl EventIndex {
+    fn build(model: &Model) -> Result<Self, KototokError> {
+        let n_internal = model.internal_tokens.len();
+        let phase2_start_rank = model.metadata.phase2_start_rank;
+        let phase1_len = model.events.len().min(phase2_start_rank as usize);
+        let mut merge_buckets_phase1 = MergeTable::buckets(phase1_len);
+        let mut merge_buckets_phase2 = MergeTable::buckets(model.events.len() - phase1_len);
+        let mut prune_index = Vec::new();
+        let mut prune_entries: Vec<(u32, Box<[u32]>)> = Vec::new();
         for (rank, ev) in model.events.iter().enumerate() {
             let rank = rank as u32;
             match ev {
@@ -136,7 +384,23 @@ impl Tokenizer {
                             )));
                         }
                     }
-                    pair_to_merge.insert((*left, *right), (rank, *result));
+                    if rank < phase2_start_rank {
+                        MergeTable::push_bucket(
+                            &mut merge_buckets_phase1,
+                            *left,
+                            *right,
+                            rank,
+                            *result,
+                        );
+                    } else {
+                        MergeTable::push_bucket(
+                            &mut merge_buckets_phase2,
+                            *left,
+                            *right,
+                            rank,
+                            *result,
+                        );
+                    }
                 }
                 VocabEvent::Prune { target, split_into } => {
                     if *target as usize >= n_internal
@@ -146,39 +410,95 @@ impl Tokenizer {
                             "prune event {rank} references internal id out of range"
                         )));
                     }
-                    has_prunes = true;
-                    let slot = &mut prune_table[*target as usize];
-                    match slot {
+                    if prune_index.is_empty() {
+                        prune_index.resize(n_internal, u32::MAX);
+                    }
+                    let slot = &mut prune_index[*target as usize];
+                    if *slot == u32::MAX {
+                        *slot = u32::try_from(prune_entries.len()).map_err(|_| {
+                            KototokError::InvalidFormat("too many prune entries".into())
+                        })?;
+                        prune_entries.push((rank, split_into.clone()));
+                    } else {
                         // Keep the earliest chronological prune for a target.
-                        Some((r, _)) if *r <= rank => {}
-                        _ => *slot = Some((rank, split_into.clone())),
+                        let entry = &mut prune_entries[*slot as usize];
+                        if entry.0 > rank {
+                            *entry = (rank, split_into.clone());
+                        }
                     }
                 }
             }
         }
 
-        let internal_to_final: Vec<Option<u32>> = model
-            .internal_tokens
-            .iter()
-            .map(|tok| tok.final_id)
-            .collect();
-        let final_to_bytes: Vec<Vec<u8>> = model
-            .final_id_to_bytes()
-            .into_iter()
-            .map(|b| b.to_vec())
-            .collect();
+        let merge_phase1 = MergeTable::build(merge_buckets_phase1);
+        let merge_phase2 = MergeTable::build(merge_buckets_phase2);
 
+        Ok(Self {
+            merge_phase1,
+            merge_phase2,
+            prune_index,
+            prune_entries,
+        })
+    }
+}
+
+/// A compiled `kototok` tokenizer. Cheap to share: it is `Send + Sync` and
+/// keeps no mutable state, so `&Tokenizer` is safe across Rayon threads.
+pub struct Tokenizer {
+    model: Model,
+    char_to_id: FxHashMap<char, u32>,
+    /// Phase-1 and Phase-2 `(left, right) -> (rank, result)` merge tables.
+    merge_phase1: MergeTable,
+    merge_phase2: MergeTable,
+    /// internal_id -> sparse `prune_entries` index for `VocabEvent::Prune`.
+    prune_index: Vec<u32>,
+    /// (rank, split_into) entries for pruned internal ids.
+    prune_entries: Vec<(u32, Box<[u32]>)>,
+    internal_to_final: Vec<Option<u32>>,
+    final_to_internal: Vec<usize>,
+    /// Validate the v2 index or build a new one on the first DP encode.
+    dp_trie: OnceLock<Arc<ByteTrie>>,
+    phase2_start_rank: u32,
+    has_phase2: bool,
+    has_prunes: bool,
+    uid: u64,
+}
+
+impl Tokenizer {
+    /// Compiles a `Model` using its default segmentation policy.
+    pub fn from_model(model: Model) -> Result<Self, KototokError> {
+        Self::from_model_with_all_layers(model.with_default_segmentation())
+    }
+
+    /// Compiles a `Model` with all retained refinement layers enabled.
+    pub fn from_model_with_all_layers(model: Model) -> Result<Self, KototokError> {
+        // On large models the token and event tables are independent scans.
+        // Keep small compilations local to avoid paying for thread startup.
+        let (tokens, events) = if model.events.len() >= 32_768 {
+            std::thread::scope(|scope| {
+                let worker = scope.spawn(|| TokenIndex::build(&model));
+                let events = EventIndex::build(&model);
+                let tokens = worker.join().expect("token index builder panicked")?;
+                Ok::<_, KototokError>((tokens, events?))
+            })?
+        } else {
+            (TokenIndex::build(&model)?, EventIndex::build(&model)?)
+        };
         let phase2_start_rank = model.metadata.phase2_start_rank;
+        let has_prunes = !events.prune_entries.is_empty();
         let has_phase2 = phase2_start_rank < model.events.len() as u32;
         let uid = NEXT_UID.fetch_add(1, Ordering::Relaxed);
 
         Ok(Self {
             model,
-            char_to_id,
-            pair_to_merge,
-            prune_table,
-            internal_to_final,
-            final_to_bytes,
+            char_to_id: tokens.char_to_id,
+            merge_phase1: events.merge_phase1,
+            merge_phase2: events.merge_phase2,
+            prune_index: events.prune_index,
+            prune_entries: events.prune_entries,
+            internal_to_final: tokens.internal_to_final,
+            final_to_internal: tokens.final_to_internal,
+            dp_trie: OnceLock::new(),
             phase2_start_rank,
             has_phase2,
             has_prunes,
@@ -189,6 +509,15 @@ impl Tokenizer {
     /// The underlying model.
     pub fn model(&self) -> &Model {
         &self.model
+    }
+
+    #[inline]
+    fn merge_table(&self, rank_min: u32) -> &MergeTable {
+        if rank_min >= self.phase2_start_rank {
+            &self.merge_phase2
+        } else {
+            &self.merge_phase1
+        }
     }
 
     #[inline]
@@ -205,7 +534,7 @@ impl Tokenizer {
         if m == NIL {
             return;
         }
-        if let Some(&(rank, _result)) = self.pair_to_merge.get(&(n.id, nodes[m].id))
+        if let Some((rank, _result)) = self.merge_table(min_rank).get(n.id, nodes[m].id)
             && rank >= min_rank
             && rank < rank_limit
         {
@@ -225,8 +554,10 @@ impl Tokenizer {
         if !self.has_prunes {
             return;
         }
-        if let Some(Some((rank, _))) = self.prune_table.get(nodes[idx].id as usize) {
-            let rank = *rank;
+        if let Some(&entry_idx) = self.prune_index.get(nodes[idx].id as usize)
+            && entry_idx != u32::MAX
+        {
+            let rank = self.prune_entries[entry_idx as usize].0;
             if rank >= min_rank && rank < rank_limit {
                 heap.push(Reverse((rank, nodes[idx].order, KIND_PRUNE, idx)));
             }
@@ -239,7 +570,24 @@ impl Tokenizer {
     /// while executing rank `r` must have `rank > r`, guaranteeing
     /// chronological termination.
     fn run_engine(&self, initial: &[u32], rank_min: u32, rank_limit: u32) -> SmallVec<[u32; 8]> {
-        let mut nodes: Vec<Node> = Vec::with_capacity(initial.len().saturating_mul(2) + 8);
+        ENGINE_SCRATCH.with(|scratch| {
+            let mut scratch = scratch.borrow_mut();
+            let EngineScratch { nodes, heap } = &mut *scratch;
+            self.run_engine_with_scratch(initial, rank_min, rank_limit, nodes, heap)
+        })
+    }
+
+    fn run_engine_with_scratch(
+        &self,
+        initial: &[u32],
+        rank_min: u32,
+        rank_limit: u32,
+        nodes: &mut Vec<Node>,
+        heap: &mut Heap,
+    ) -> SmallVec<[u32; 8]> {
+        nodes.clear();
+        heap.clear();
+        nodes.reserve(initial.len().saturating_mul(2) + 8);
         for (pos, &id) in initial.iter().enumerate() {
             nodes.push(Node {
                 id,
@@ -254,10 +602,9 @@ impl Tokenizer {
             });
         }
         let mut head = if initial.is_empty() { NIL } else { 0 };
-        let mut heap: Heap = BinaryHeap::new();
         for idx in 0..initial.len() {
-            self.try_enqueue_merge(&nodes, &mut heap, idx, rank_min, rank_limit);
-            self.try_enqueue_prune(&nodes, &mut heap, idx, rank_min, rank_limit);
+            self.try_enqueue_merge(nodes, heap, idx, rank_min, rank_limit);
+            self.try_enqueue_prune(nodes, heap, idx, rank_min, rank_limit);
         }
 
         while let Some(Reverse((rank, _order, kind, idx))) = heap.pop() {
@@ -271,7 +618,8 @@ impl Tokenizer {
                     if !nodes[m].alive {
                         continue;
                     }
-                    let Some(&(r, result)) = self.pair_to_merge.get(&(n.id, nodes[m].id)) else {
+                    let Some((r, result)) = self.merge_table(rank_min).get(n.id, nodes[m].id)
+                    else {
                         continue;
                     };
                     if r != rank {
@@ -300,11 +648,11 @@ impl Tokenizer {
                     }
                     // Chronological enqueue: only rank > cur_rank.
                     let min = rank + 1;
-                    self.try_enqueue_merge(&nodes, &mut heap, new_idx, min, rank_limit);
+                    self.try_enqueue_merge(nodes, heap, new_idx, min, rank_limit);
                     if p != NIL {
-                        self.try_enqueue_merge(&nodes, &mut heap, p, min, rank_limit);
+                        self.try_enqueue_merge(nodes, heap, p, min, rank_limit);
                     }
-                    self.try_enqueue_prune(&nodes, &mut heap, new_idx, min, rank_limit);
+                    self.try_enqueue_prune(nodes, heap, new_idx, min, rank_limit);
                 }
                 _ => {
                     // KIND_PRUNE
@@ -312,9 +660,13 @@ impl Tokenizer {
                     if !n.alive {
                         continue;
                     }
-                    let Some(Some((r, split))) = self.prune_table.get(n.id as usize) else {
+                    let Some(&entry_idx) = self.prune_index.get(n.id as usize) else {
                         continue;
                     };
+                    if entry_idx == u32::MAX {
+                        continue;
+                    }
+                    let (r, split) = &self.prune_entries[entry_idx as usize];
                     if *r != rank {
                         continue;
                     }
@@ -366,14 +718,14 @@ impl Tokenizer {
 
                     let min = rank + 1;
                     if p != NIL {
-                        self.try_enqueue_merge(&nodes, &mut heap, p, min, rank_limit);
+                        self.try_enqueue_merge(nodes, heap, p, min, rank_limit);
                     }
                     // Enqueue pair events for each spliced node and any prunes
                     // that now apply to them.
                     let mut cur = first_new;
                     while cur != NIL {
-                        self.try_enqueue_merge(&nodes, &mut heap, cur, min, rank_limit);
-                        self.try_enqueue_prune(&nodes, &mut heap, cur, min, rank_limit);
+                        self.try_enqueue_merge(nodes, heap, cur, min, rank_limit);
+                        self.try_enqueue_prune(nodes, heap, cur, min, rank_limit);
                         cur = nodes[cur].next;
                         if cur == nx {
                             break;
@@ -415,9 +767,44 @@ impl Tokenizer {
             if inner.len() >= PHASE1_CACHE_CAP {
                 inner.clear();
             }
-            inner.insert(Box::from(chunk), result.clone());
+            inner.insert(Phase1Key::from_slice(chunk), result.clone());
         });
         Ok(result)
+    }
+
+    /// Appends a Phase-1 chunk encoding without cloning cache hits first.
+    fn encode_phase1_internal_into(
+        &self,
+        chunk: &[u8],
+        dst: &mut Vec<u32>,
+    ) -> Result<(), KototokError> {
+        if chunk.len() > PHASE1_CACHE_MAX_CHUNK {
+            dst.extend_from_slice(&self.phase1_uncached(chunk));
+            return Ok(());
+        }
+        let hit = PHASE1_CACHE.with(|c| {
+            let cache = c.borrow();
+            if let Some(ids) = cache.get(&self.uid).and_then(|inner| inner.get(chunk)) {
+                dst.extend_from_slice(ids);
+                true
+            } else {
+                false
+            }
+        });
+        if hit {
+            return Ok(());
+        }
+        let result = self.phase1_uncached(chunk);
+        PHASE1_CACHE.with(|c| {
+            let mut cache = c.borrow_mut();
+            let inner = cache.entry(self.uid).or_default();
+            if inner.len() >= PHASE1_CACHE_CAP {
+                inner.clear();
+            }
+            inner.insert(Phase1Key::from_slice(chunk), result.clone());
+        });
+        dst.extend_from_slice(&result);
+        Ok(())
     }
 
     /// Initial internal ids for a chunk + Phase-1 event replay
@@ -449,13 +836,73 @@ impl Tokenizer {
         self.run_engine(&ids, 0, self.phase2_start_rank)
     }
 
-    /// Phase-2 encode: concatenated Phase-1 ids within a soft-bounded segment.
-    fn phase2_segment(&self, ids: &[u32]) -> SmallVec<[u32; 8]> {
+    fn phase2_segment_uncached(&self, ids: &[u32]) -> SmallVec<[u32; 8]> {
         if !self.has_phase2 && !self.has_prunes {
             return SmallVec::from_slice(ids);
         }
         let limit = self.model.events.len() as u32;
         self.run_engine(ids, self.phase2_start_rank, limit)
+    }
+
+    /// Phase-2 encode: concatenated Phase-1 ids within a soft-bounded segment.
+    /// Segments are context-independent, so memoize them like Phase-1 chunks.
+    fn phase2_segment(&self, ids: &[u32]) -> SmallVec<[u32; 8]> {
+        if ids.len() > PHASE2_CACHE_MAX_IDS {
+            return self.phase2_segment_uncached(ids);
+        }
+        if let Some(hit) = PHASE2_CACHE.with(|c| {
+            c.borrow()
+                .get(&self.uid)
+                .and_then(|inner| inner.get(ids))
+                .cloned()
+        }) {
+            return hit;
+        }
+        let result = self.phase2_segment_uncached(ids);
+        PHASE2_CACHE.with(|c| {
+            let mut cache = c.borrow_mut();
+            let inner = cache.entry(self.uid).or_default();
+            if inner.len() >= PHASE2_CACHE_CAP {
+                inner.clear();
+            }
+            inner.insert(Phase2Key::from_slice(ids), result.clone());
+        });
+        result
+    }
+
+    /// Appends final ids for one Phase-2 segment without cloning cache hits.
+    fn append_phase2_final(&self, ids: &[u32], out: &mut Vec<u32>) -> Result<(), KototokError> {
+        if ids.len() <= PHASE2_CACHE_MAX_IDS
+            && let Some(result) = PHASE2_CACHE.with(|c| {
+                c.borrow()
+                    .get(&self.uid)
+                    .and_then(|inner| inner.get(ids))
+                    .map(|segment| {
+                        for &id in segment.iter() {
+                            out.push(self.internal_to_final_id(id)?);
+                        }
+                        Ok::<(), KototokError>(())
+                    })
+            })
+        {
+            return result;
+        }
+
+        let result = self.phase2_segment_uncached(ids);
+        if ids.len() <= PHASE2_CACHE_MAX_IDS {
+            PHASE2_CACHE.with(|c| {
+                let mut cache = c.borrow_mut();
+                let inner = cache.entry(self.uid).or_default();
+                if inner.len() >= PHASE2_CACHE_CAP {
+                    inner.clear();
+                }
+                inner.insert(Phase2Key::from_slice(ids), result.clone());
+            });
+        }
+        for id in result.iter().copied() {
+            out.push(self.internal_to_final_id(id)?);
+        }
+        Ok(())
     }
 
     #[inline]
@@ -469,35 +916,52 @@ impl Tokenizer {
 
     /// Runs pretokenize + Phase 1 + Phase 2 and returns final token ids.
     fn encode_final_ids(&self, text: &str) -> Result<Vec<u32>, KototokError> {
-        let mut pts = Vec::new();
-        pretokenize_into(text, &self.model.pretok, &mut pts);
+        ENCODE_SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            let EncodeScratch { pts, segment } = &mut *scratch;
+            self.encode_final_ids_scratch(text, pts, segment)
+        })
+    }
+
+    fn encode_final_ids_scratch(
+        &self,
+        text: &str,
+        pts: &mut Vec<PreToken>,
+        segment: &mut Vec<u32>,
+    ) -> Result<Vec<u32>, KototokError> {
+        // Pre-token density sits near one span per four bytes on mixed text;
+        // reserve once per thread and then reuse that allocation across calls.
+        let reserve = (text.len() / 4 + 8).min(RESERVE_CAP);
+        if pts.capacity() < reserve {
+            pts.reserve(reserve - pts.capacity());
+        }
+        pretokenize_into(text, &self.model.pretok, pts);
         let max_seg = self.model.pretok.max_segment_chunks.max(1);
 
-        let mut out = Vec::new();
-        let mut segment: Vec<u32> = Vec::new();
+        // Pre-size the output: typical corpora land near one token per four
+        // bytes, so this avoids the reallocation cascade per encode call.
+        let mut out = Vec::with_capacity(reserve);
+        segment.clear();
         let mut seg_chunks = 0usize;
 
         let flush_segment = |tok: &Tokenizer, segment: &mut Vec<u32>, out: &mut Vec<u32>| {
             if segment.is_empty() {
                 return Ok(());
             }
-            for id in tok.phase2_segment(segment).iter().copied() {
-                out.push(tok.internal_to_final_id(id)?);
-            }
+            tok.append_phase2_final(segment, out)?;
             segment.clear();
             Ok::<(), KototokError>(())
         };
 
-        for pt in &pts {
-            let ids = self.encode_phase1_internal(&text.as_bytes()[pt.start..pt.end])?;
-            segment.extend_from_slice(&ids);
+        for pt in pts.iter() {
+            self.encode_phase1_internal_into(&text.as_bytes()[pt.start..pt.end], &mut *segment)?;
             seg_chunks += 1;
             if pt.hard_break_after || seg_chunks >= max_seg {
-                flush_segment(self, &mut segment, &mut out)?;
+                flush_segment(self, &mut *segment, &mut out)?;
                 seg_chunks = 0;
             }
         }
-        flush_segment(self, &mut segment, &mut out)?;
+        flush_segment(self, &mut *segment, &mut out)?;
         Ok(out)
     }
 
@@ -506,19 +970,108 @@ impl Tokenizer {
         self.encode_final_ids(text)
     }
 
-    /// Encodes text to `(final_id, byte_start, byte_end)` spans computed from
-    /// each token's byte length.
-    pub fn encode_with_offsets(
+    fn final_bytes(&self) -> FinalByteTable<'_> {
+        FinalByteTable {
+            tokens: &self.model.internal_tokens,
+            final_to_internal: &self.final_to_internal,
+        }
+    }
+
+    /// The lazily built byte trie over the alive final vocabulary.
+    fn dp_trie(&self) -> &ByteTrie {
+        self.dp_trie.get_or_init(|| {
+            let table = self.final_bytes();
+            if let Some(trie) = &self.model.dp_cache.0
+                && trie.matches(&table)
+            {
+                return Arc::clone(trie);
+            }
+            Arc::new(ByteTrie::from_table(&table))
+        })
+    }
+
+    /// Emits the minimum-token tiling of one Phase-2 segment.
+    ///
+    /// Pre-token spans are the model's own soft boundaries, so a segment is
+    /// exactly one Phase-2 merge window. If the vocabulary cannot tile the
+    /// segment (a byte with no alive final token), replay the segment's merge
+    /// events instead, which keeps `dp` total on any model.
+    fn flush_dp_segment(
         &self,
-        text: &str,
-    ) -> Result<Vec<(u32, usize, usize)>, KototokError> {
-        let ids = self.encode_final_ids(text)?;
+        text_bytes: &[u8],
+        chunks: &[(usize, usize)],
+        out: &mut Vec<u32>,
+    ) -> Result<(), KototokError> {
+        let start = chunks.first().map(|c| c.0).unwrap_or(0);
+        let end = chunks.last().map(|c| c.1).unwrap_or(0);
+        if self.dp_trie().encode_min_tokens(
+            &self.model.internal_tokens,
+            &text_bytes[start..end],
+            out,
+        ) {
+            return Ok(());
+        }
+        let mut ids: Vec<u32> = Vec::with_capacity(end - start);
+        for &(chunk_start, chunk_end) in chunks {
+            ids.extend_from_slice(
+                &self.encode_phase1_internal(&text_bytes[chunk_start..chunk_end])?,
+            );
+        }
+        for id in self.phase2_segment(&ids).iter().copied() {
+            out.push(self.internal_to_final_id(id)?);
+        }
+        Ok(())
+    }
+
+    /// Runs pretokenize + exact minimum-token DP and returns final token ids.
+    ///
+    /// Segments are the same Phase-2 windows the merge replay uses (hard
+    /// pre-token breaks and `max_segment_chunks`), so `dp` never emits a token
+    /// that crosses a boundary the model declares absolute.
+    fn encode_dp_ids(&self, text: &str) -> Result<Vec<u32>, KototokError> {
+        let mut pts = Vec::with_capacity((text.len() / 4 + 8).min(RESERVE_CAP));
+        pretokenize_into(text, &self.model.pretok, &mut pts);
+        let text_bytes = text.as_bytes();
+        let max_seg = self.model.pretok.max_segment_chunks.max(1);
+
+        let mut out = Vec::with_capacity((text.len() / 4 + 8).min(RESERVE_CAP));
+        let mut chunks: Vec<(usize, usize)> = Vec::with_capacity(max_seg);
+        for pt in &pts {
+            chunks.push((pt.start, pt.end));
+            if pt.hard_break_after || chunks.len() >= max_seg {
+                self.flush_dp_segment(text_bytes, &chunks, &mut out)?;
+                chunks.clear();
+            }
+        }
+        if !chunks.is_empty() {
+            self.flush_dp_segment(text_bytes, &chunks, &mut out)?;
+        }
+        Ok(out)
+    }
+
+    /// Exact minimum-token encode (`--mode dp`).
+    ///
+    /// Token count is never larger than [`Tokenizer::encode`] on the same text,
+    /// and `decode(encode_dp(text)) == text` for any valid UTF-8 input.
+    pub fn encode_dp(&self, text: &str) -> Result<Vec<u32>, KototokError> {
+        self.encode_dp_ids(text)
+    }
+
+    /// Encodes text with an explicit encoder algorithm.
+    pub fn encode_with_mode(&self, text: &str, mode: EncodeMode) -> Result<Vec<u32>, KototokError> {
+        match mode {
+            EncodeMode::Bpe => self.encode_final_ids(text),
+            EncodeMode::MinTokenDp => self.encode_dp_ids(text),
+        }
+    }
+
+    fn offsets_for(&self, ids: &[u32]) -> Result<Vec<(u32, usize, usize)>, KototokError> {
         let mut pos = 0usize;
         let mut out = Vec::with_capacity(ids.len());
-        for id in ids {
+        for &id in ids {
             let len = self
-                .final_to_bytes
-                .get(id as usize)
+                .final_bytes()
+                .get(id)
                 .map(|b| b.len())
                 .ok_or(KototokError::InvalidTokenId(id))?;
             out.push((id, pos, pos + len));
@@ -527,18 +1080,49 @@ impl Tokenizer {
         Ok(out)
     }
 
-    /// Encodes text and returns each token's bytes as lossy strings.
-    pub fn tokenize_pieces(&self, text: &str) -> Result<Vec<String>, KototokError> {
-        let ids = self.encode_final_ids(text)?;
+    fn pieces_for(&self, ids: Vec<u32>) -> Result<Vec<String>, KototokError> {
         let mut out = Vec::with_capacity(ids.len());
         for id in ids {
             let bytes = self
-                .final_to_bytes
-                .get(id as usize)
+                .final_bytes()
+                .get(id)
                 .ok_or(KototokError::InvalidTokenId(id))?;
             out.push(String::from_utf8_lossy(bytes).into_owned());
         }
         Ok(out)
+    }
+
+    /// Encodes text to `(final_id, byte_start, byte_end)` spans computed from
+    /// each token's byte length.
+    pub fn encode_with_offsets(
+        &self,
+        text: &str,
+    ) -> Result<Vec<(u32, usize, usize)>, KototokError> {
+        self.encode_with_offsets_mode(text, EncodeMode::Bpe)
+    }
+
+    /// [`Tokenizer::encode_with_offsets`] with an explicit encoder algorithm.
+    pub fn encode_with_offsets_mode(
+        &self,
+        text: &str,
+        mode: EncodeMode,
+    ) -> Result<Vec<(u32, usize, usize)>, KototokError> {
+        let ids = self.encode_with_mode(text, mode)?;
+        self.offsets_for(&ids)
+    }
+
+    /// Encodes text and returns each token's bytes as lossy strings.
+    pub fn tokenize_pieces(&self, text: &str) -> Result<Vec<String>, KototokError> {
+        self.tokenize_pieces_mode(text, EncodeMode::Bpe)
+    }
+
+    /// [`Tokenizer::tokenize_pieces`] with an explicit encoder algorithm.
+    pub fn tokenize_pieces_mode(
+        &self,
+        text: &str,
+        mode: EncodeMode,
+    ) -> Result<Vec<String>, KototokError> {
+        self.pieces_for(self.encode_with_mode(text, mode)?)
     }
 
     /// Encodes a batch of texts.
@@ -548,31 +1132,31 @@ impl Tokenizer {
 
     /// Decodes final ids to raw bytes.
     pub fn decode_bytes(&self, ids: &[u32]) -> Result<Vec<u8>, KototokError> {
-        dec::decode_bytes(&self.final_to_bytes, ids)
+        dec::decode_bytes_table(&self.final_bytes(), ids)
     }
 
     /// Decodes final ids to a `String`.
     pub fn decode(&self, ids: &[u32]) -> Result<String, KototokError> {
-        dec::decode(&self.final_to_bytes, ids)
+        dec::decode_table(&self.final_bytes(), ids)
     }
 
     /// Lossy decode that never fails; unknown ids are skipped.
     pub fn decode_lossy(&self, ids: &[u32]) -> String {
-        dec::decode_lossy(&self.final_to_bytes, ids)
+        dec::decode_lossy_table(&self.final_bytes(), ids)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{InternalToken, ModelMetadata, PreTokenizerConfig, TokenKind};
+    use crate::model::{InternalToken, ModelMetadata, PreTokenizerConfig, TokenKind, token_bytes};
     use crate::script::is_kanji_to_hiragana_cross;
 
     fn byte_tokens() -> Vec<InternalToken> {
         (0..256u32)
             .map(|b| InternalToken {
                 internal_id: b,
-                bytes: vec![b as u8],
+                bytes: token_bytes(&[b as u8]),
                 kind: if b < 128 {
                     TokenKind::Ascii
                 } else {
@@ -605,13 +1189,14 @@ mod tests {
             events,
             tag_ranges: Vec::new(),
             tagged_prunes: Vec::new(),
+            dp_cache: Default::default(),
         }
     }
 
     fn merged(id: u32, bytes: &[u8], kind: TokenKind, alive: bool) -> InternalToken {
         InternalToken {
             internal_id: id,
-            bytes: bytes.to_vec(),
+            bytes: token_bytes(bytes),
             kind,
             final_id: if alive { Some(id) } else { None },
         }
@@ -620,7 +1205,7 @@ mod tests {
     fn atomic(id: u32, s: &str) -> InternalToken {
         InternalToken {
             internal_id: id,
-            bytes: s.as_bytes().to_vec(),
+            bytes: token_bytes(s.as_bytes()),
             kind: TokenKind::AtomicChar,
             final_id: Some(id),
         }
@@ -634,6 +1219,117 @@ mod tests {
             Tokenizer::from_model(model),
             Err(KototokError::InvalidFormat(_))
         ));
+    }
+
+    #[test]
+    fn inverse_index_preserves_gaps_and_duplicate_ids() {
+        let mut model = base_model(vec![], vec![], 0);
+        model.internal_tokens[1].final_id = None;
+        model.internal_tokens[2].final_id = Some(0);
+        model.internal_tokens[3].final_id = Some(258);
+        let tok = Tokenizer::from_model(model).unwrap();
+        assert_eq!(
+            tok.decode_bytes(&[0, 1, 2, 3, 256, 257, 258]).unwrap(),
+            [2, 3]
+        );
+        assert!(matches!(
+            tok.decode_bytes(&[259]),
+            Err(KototokError::InvalidTokenId(259))
+        ));
+        assert_eq!(tok.decode_lossy(&[259, 65]), "A");
+    }
+
+    #[test]
+    fn dp_handles_equal_prefixes_and_duplicate_bytes() {
+        let pieces: &[&[u8]] = &[b"ab", b"ab\0", b"ab\0c", b"abcdefghij", b"abcdefghi", b"ab"];
+        let extra = pieces
+            .iter()
+            .enumerate()
+            .map(|(i, bytes)| merged(256 + i as u32, bytes, TokenKind::MergedPhase1, true))
+            .collect();
+        let tok = Tokenizer::from_model(base_model(extra, vec![], 0)).unwrap();
+        for (i, bytes) in pieces[..5].iter().enumerate() {
+            let mut out = Vec::new();
+            assert!(
+                tok.dp_trie()
+                    .encode_min_tokens(&tok.model.internal_tokens, bytes, &mut out)
+            );
+            assert_eq!(out, [256 + i as u32]);
+        }
+    }
+
+    #[test]
+    fn dp_v2_cache_covers_branches_duplicates_and_sparse_ids() {
+        let pieces: &[&[u8]] = &[
+            b"abcdefgh",
+            b"abcdxyz",
+            b"abcdefgh",
+            b"abcdxyz123",
+            b"",
+            b"abcde",
+        ];
+        let mut model = base_model(
+            pieces
+                .iter()
+                .enumerate()
+                .map(|(i, &bytes)| merged(256 + i as u32, bytes, TokenKind::MergedPhase1, true))
+                .collect(),
+            vec![],
+            0,
+        );
+        model.internal_tokens[260].final_id = Some(270);
+        let loaded = Model::from_binary_bytes(&model.to_binary_v2_bytes().unwrap()).unwrap();
+        let tok = Tokenizer::from_model(loaded.clone()).unwrap();
+        assert!(tok.dp_trie.get().is_none());
+        assert!(std::ptr::eq(
+            tok.dp_trie(),
+            loaded.dp_cache.0.as_deref().unwrap()
+        ));
+        for (text, expected) in [
+            ("abcdefgh", vec![256]),
+            ("abcdxyz", vec![257]),
+            ("abcdxyz123", vec![259]),
+            ("abcde", vec![261]),
+            ("abcdeQ", vec![261, 81]),
+            ("abc", vec![97, 98, 99]),
+        ] {
+            assert_eq!(tok.encode_dp(text).unwrap(), expected);
+        }
+        // Edit a token inside a compressed path without changing its length.
+        let mut edited = loaded.clone();
+        edited.internal_tokens[256].bytes = token_bytes(b"abQQQQQQ");
+        let tok = Tokenizer::from_model(edited).unwrap();
+        assert!(tok.dp_trie.get().is_none());
+        assert_eq!(tok.encode_dp("abcdefgh").unwrap(), [258]);
+        assert_eq!(tok.encode_dp("abQQQQQQ").unwrap(), [256]);
+
+        let mut filtered = loaded;
+        filtered.metadata.strict_opt_in = true;
+        filtered.events.push(VocabEvent::Merge {
+            left: 97,
+            right: 98,
+            result: 256,
+        });
+        filtered.tag_ranges.push(crate::TagRange {
+            start: 0,
+            end: 1,
+            tag: "extra".into(),
+        });
+        let tok = Tokenizer::from_model(filtered).unwrap();
+        assert!(tok.dp_trie.get().is_none());
+        assert_eq!(tok.encode_dp("abcdefgh").unwrap(), [258]);
+    }
+
+    #[test]
+    fn dp_invalid_cached_edges_rebuild_without_emitting_wrong_ids() {
+        let mut model = base_model(vec![], vec![], 0);
+        let bytes = model.to_binary_v2_bytes().unwrap();
+        model = Model::from_binary_bytes(&bytes).unwrap();
+        let trie = Arc::get_mut(model.dp_cache.0.as_mut().unwrap()).unwrap();
+        trie.labels.swap(98, 99);
+        let tok = Tokenizer::from_model(model).unwrap();
+        assert!(tok.dp_trie.get().is_none());
+        assert_eq!(tok.encode_dp("ab").unwrap(), [97, 98]);
     }
 
     #[test]
@@ -673,7 +1369,7 @@ mod tests {
                 },
                 VocabEvent::Prune {
                     target: 256,
-                    split_into: vec![97, 98],
+                    split_into: vec![97, 98].into_boxed_slice(),
                 },
                 VocabEvent::Merge {
                     left: 98,
@@ -821,6 +1517,85 @@ mod tests {
         ));
     }
 
+    /// ASCII, Japanese, emoji and control bytes on a byte-only vocabulary:
+    /// `dp` must reproduce the input byte-for-byte and never use more tokens
+    /// than the merge replay.
+    #[test]
+    fn dp_roundtrip_and_bound_on_byte_model() {
+        let tok = Tokenizer::from_model(base_model(vec![], vec![], 0)).unwrap();
+        assert!(tok.dp_trie.get().is_none(), "trie must build lazily");
+        for text in [
+            "",
+            "hello world",
+            "日本語のテキスト",
+            "🎉🎊🀄",
+            "\0\t\n\r",
+            "a🎉あ1 ２。",
+            "combining e\u{0301} and \u{FE0F}",
+        ] {
+            let bpe = tok.encode(text).unwrap();
+            let dp = tok.encode_dp(text).unwrap();
+            assert_eq!(tok.decode(&dp).unwrap(), text, "text {text:?}");
+            assert!(dp.len() <= bpe.len(), "text {text:?}");
+        }
+        assert!(tok.dp_trie.get().is_some(), "trie built on first dp encode");
+        // Root plus one leaf per byte-level token.
+        assert!(tok.dp_trie.get().unwrap().node_count() > 256);
+    }
+
+    /// A live vocabulary token whose byte string crosses a pre-token chunk
+    /// boundary is unreachable by the merge replay (no merge event produces
+    /// it), yet the DP tiling can spend it. This is the compression win `dp`
+    /// exists for.
+    #[test]
+    fn dp_uses_token_unreachable_by_merge_replay() {
+        let ghost = merged(257, "あb".as_bytes(), TokenKind::MergedPhase2, true);
+        let tok =
+            Tokenizer::from_model(base_model(vec![atomic(256, "あ"), ghost], vec![], 0)).unwrap();
+        let bpe = tok.encode("あb").unwrap();
+        assert_eq!(bpe.len(), 2, "replay falls back to atomic char + byte");
+        let dp = tok.encode_dp("あb").unwrap();
+        assert_eq!(dp, vec![257]);
+        assert_eq!(tok.decode(&dp).unwrap(), "あb");
+    }
+
+    #[test]
+    fn dp_offsets_tile_the_input() {
+        let tok = Tokenizer::from_model(base_model(
+            vec![merged(256, b"ab", TokenKind::MergedPhase1, true)],
+            vec![VocabEvent::Merge {
+                left: 97,
+                right: 98,
+                result: 256,
+            }],
+            1,
+        ))
+        .unwrap();
+        let text = "abab x";
+        let spans = tok
+            .encode_with_offsets_mode(text, EncodeMode::MinTokenDp)
+            .unwrap();
+        let mut pos = 0;
+        for &(id, start, end) in &spans {
+            assert_eq!(start, pos);
+            assert_eq!(
+                &text.as_bytes()[start..end],
+                tok.decode_bytes(&[id]).unwrap()
+            );
+            pos = end;
+        }
+        assert_eq!(pos, text.len());
+        let pieces = tok
+            .tokenize_pieces_mode(text, EncodeMode::MinTokenDp)
+            .unwrap();
+        assert_eq!(pieces.len(), spans.len());
+        // `EncodeMode::Bpe` is exactly the default path.
+        assert_eq!(
+            tok.encode_with_mode(text, EncodeMode::Bpe).unwrap(),
+            tok.encode(text).unwrap()
+        );
+    }
+
     mod proptests {
         use super::*;
         use proptest::prelude::*;
@@ -841,6 +1616,39 @@ mod tests {
                 let tok = Tokenizer::from_model(base_model(vec![], vec![], 0)).unwrap();
                 let ids = tok.encode(&s).unwrap();
                 prop_assert_eq!(tok.decode(&ids).unwrap(), s);
+            }
+
+            /// `dp` is lossless on the same arbitrary Unicode inputs.
+            #[test]
+            fn dp_decode_roundtrip_byte_model(s in any_string()) {
+                let tok = Tokenizer::from_model(base_model(vec![], vec![], 0)).unwrap();
+                let ids = tok.encode_dp(&s).unwrap();
+                prop_assert_eq!(tok.decode(&ids).unwrap(), s);
+            }
+
+            /// `dp` is lossless and never spends more tokens than the replay,
+            /// including across pre-token chunk boundaries.
+            #[test]
+            fn dp_never_exceeds_replay(s in any_string()) {
+                let model = base_model(
+                    vec![
+                        atomic(256, "あ"),
+                        atomic(257, "。"),
+                        merged(258, b"ab", TokenKind::MergedPhase1, true),
+                        merged(259, "あb".as_bytes(), TokenKind::MergedPhase2, true),
+                    ],
+                    vec![VocabEvent::Merge {
+                        left: 97,
+                        right: 98,
+                        result: 258,
+                    }],
+                    1,
+                );
+                let tok = Tokenizer::from_model(model).unwrap();
+                let bpe = tok.encode(&s).unwrap();
+                let dp = tok.encode_dp(&s).unwrap();
+                prop_assert_eq!(tok.decode(&dp).unwrap(), s);
+                prop_assert!(dp.len() <= bpe.len());
             }
 
             /// With atomic chars + a phase1 merge, still lossless.

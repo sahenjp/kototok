@@ -24,3 +24,4 @@ eval/global_68/hf_global_*.json
 *.profraw
 .DS_Store
 *.tsuzuri/
+/eval/ja_compression/data/

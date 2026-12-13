@@ -1,0 +1,26 @@
+name: kototok_ja_dp262k
+format: ktok-v2
+events: 256104
+Utf8AuditReport {
+    total_internal_tokens: 262144,
+    alive_vocab_size: 262144,
+    alive_non_fallback_tokens: 262016,
+    byte_fallback_tokens: 128,
+    pruned_tokens: 0,
+    atomic_char_alive: 5784,
+    phase1_merged_alive: 98818,
+    phase2_merged_alive: 157286,
+    valid_utf8_learned_tokens: 261888,
+    invalid_utf8_learned_tokens: 0,
+    invalid_utf8_rate: 0.0,
+    script_breakdown: ScriptBreakdown {
+        ascii: 37659,
+        hiragana: 20342,
+        katakana: 21721,
+        kanji: 32536,
+        kanji_hiragana: 98350,
+        mixed_utf8: 51408,
+        byte_fallback: 128,
+        invalid_utf8: 0,
+    },
+}

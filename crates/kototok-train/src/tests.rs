@@ -229,7 +229,7 @@ fn self_pairs_prune_and_contextual_merges_match_reference() {
                 },
                 VocabEvent::Prune {
                     target: aa,
-                    split_into: vec![a, a],
+                    split_into: vec![a, a].into_boxed_slice(),
                 },
             ]
         );

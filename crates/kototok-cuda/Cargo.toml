@@ -1,0 +1,18 @@
+[package]
+name = "kototok-cuda"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+kototok-core = { path = "../kototok-core", optional = true }
+rayon = { workspace = true, optional = true }
+
+[features]
+cuda = ["dep:kototok-core", "dep:rayon"]
+
+[[bin]]
+name = "cuda-bench"
+path = "src/main.rs"
+required-features = ["cuda"]

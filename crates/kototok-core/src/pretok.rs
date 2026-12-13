@@ -24,16 +24,49 @@ pub struct PreToken {
 const MAX_SPACE_RUN: usize = 8;
 const MAX_OPERATOR_RUN: usize = 3;
 
+/// Decodes the UTF-8 scalar at `pos` directly from bytes. Every call site is
+/// at a char boundary, and `text` is already guaranteed valid UTF-8.
+#[inline]
+fn utf8_at(bytes: &[u8], pos: usize) -> (char, usize) {
+    let b0 = bytes[pos];
+    if b0 < 0x80 {
+        return (b0 as char, 1);
+    }
+    if b0 < 0xE0 {
+        let cp = (u32::from(b0 & 0x1F) << 6) | u32::from(bytes[pos + 1] & 0x3F);
+        return (char::from_u32(cp).unwrap(), 2);
+    }
+    if b0 < 0xF0 {
+        let cp = (u32::from(b0 & 0x0F) << 12)
+            | (u32::from(bytes[pos + 1] & 0x3F) << 6)
+            | u32::from(bytes[pos + 2] & 0x3F);
+        return (char::from_u32(cp).unwrap(), 3);
+    }
+    let cp = (u32::from(b0 & 0x07) << 18)
+        | (u32::from(bytes[pos + 1] & 0x3F) << 12)
+        | (u32::from(bytes[pos + 2] & 0x3F) << 6)
+        | u32::from(bytes[pos + 3] & 0x3F);
+    (char::from_u32(cp).unwrap(), 4)
+}
+
+/// Returns the script class, UTF-8 byte length, and scalar at `pos`.
+#[inline]
+fn class_char_at(text: &str, pos: usize) -> (ScriptClass, usize, char) {
+    let bytes = text.as_bytes();
+    let b = bytes[pos];
+    if b < 128 {
+        (classify_ascii_byte(b), 1, b as char)
+    } else {
+        let (ch, len) = utf8_at(bytes, pos);
+        (classify_char(ch), len, ch)
+    }
+}
+
 /// Returns the script class and UTF-8 byte length of the char at `pos`.
 #[inline]
 fn class_at(text: &str, pos: usize) -> (ScriptClass, usize) {
-    let b = text.as_bytes()[pos];
-    if b < 128 {
-        (classify_ascii_byte(b), 1)
-    } else {
-        let ch = text[pos..].chars().next().unwrap();
-        (classify_char(ch), ch.len_utf8())
-    }
+    let (cls, len, _) = class_char_at(text, pos);
+    (cls, len)
 }
 
 /// Letter classes that `StandardGpt` groups into a single run.
@@ -53,7 +86,7 @@ fn is_gpt_letter(cls: ScriptClass) -> bool {
 
 #[inline]
 fn char_at(text: &str, pos: usize) -> char {
-    text[pos..].chars().next().unwrap()
+    utf8_at(text.as_bytes(), pos).0
 }
 
 /// Run-state for the multilingual script DFA. Unlike the legacy Japanese DFA,
@@ -135,8 +168,7 @@ fn consume_multilingual_run(
     let mut chars_used = 1usize;
     let mut state = multi_run_state_of(cls0, char_at(text, pos));
     while end < n && chars_used < max_chars {
-        let (cls, len) = class_at(text, end);
-        let ch = char_at(text, end);
+        let (cls, len, ch) = class_char_at(text, end);
         let (cont, next) = multi_run_step(state, cls, ch, mode);
         if !cont {
             break;

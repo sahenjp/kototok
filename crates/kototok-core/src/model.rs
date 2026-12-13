@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use smallvec::SmallVec;
 use thiserror::Error;
 
 /// Binary magic header for `.ktok` serialized tokenizer models.
@@ -6,6 +7,9 @@ pub const KTOK_MAGIC: [u8; 4] = *b"KTOK";
 
 /// Binary and metadata format version.
 pub const KTOK_FORMAT_VERSION: u32 = 1;
+
+/// Compact little-endian binary `.ktok` payload version.
+pub const KTOK_FORMAT_VERSION_V2: u32 = 2;
 
 /// Pre-tokenization strategy controlling boundary splits before BPE merges.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,11 +80,22 @@ pub enum TokenKind {
     MergedPhase2,
 }
 
+/// Inline byte storage for internal tokens. Most learned pieces fit in
+/// sixteen bytes, avoiding hundreds of thousands of heap allocations while
+/// loading large vocabularies.
+pub type TokenBytes = SmallVec<[u8; 16]>;
+
+/// Builds inline token byte storage from a slice.
+#[inline]
+pub fn token_bytes(bytes: &[u8]) -> TokenBytes {
+    SmallVec::from_slice(bytes)
+}
+
 /// Entry in the internal token table, indexed by `internal_id`.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct InternalToken {
     pub internal_id: u32,
-    pub bytes: Vec<u8>,
+    pub bytes: TokenBytes,
     pub kind: TokenKind,
     /// `Some(0..vocab_size)` if active in the exported vocabulary, `None` if pruned.
     pub final_id: Option<u32>,
@@ -90,7 +105,7 @@ pub struct InternalToken {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub enum VocabEvent {
     Merge { left: u32, right: u32, result: u32 },
-    Prune { target: u32, split_into: Vec<u32> },
+    Prune { target: u32, split_into: Box<[u32]> },
 }
 
 /// Metadata summarizing a trained `kototok` model.
@@ -150,6 +165,27 @@ pub struct TagRange {
     pub tag: String,
 }
 
+/// Derived DP index, excluded from serialization and logical model equality.
+/// Use `Default::default()` when constructing a model from scratch.
+#[derive(Clone, Default)]
+pub struct DpCache(pub(crate) Option<std::sync::Arc<crate::dp::ByteTrie>>);
+
+impl std::fmt::Debug for DpCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DpCache")
+            .field("present", &self.0.is_some())
+            .finish()
+    }
+}
+
+impl PartialEq for DpCache {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for DpCache {}
+
 /// Complete serialized representation of a trained `kototok` tokenizer.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct Model {
@@ -168,6 +204,9 @@ pub struct Model {
     /// makes them toggleable without moving them.
     #[serde(default)]
     pub tagged_prunes: Vec<(u32, String)>,
+    /// Optional acceleration data supplied by the v2 binary reader.
+    #[serde(skip)]
+    pub dp_cache: DpCache,
 }
 
 impl Model {
@@ -291,18 +330,19 @@ pub(crate) const MAX_SPARSE_ID_GAP: u64 = 1_048_576;
 impl Model {
     /// Validates that sparse `final_id`s cannot force an enormous decode table.
     pub(crate) fn validate_final_id_sparsity(&self) -> Result<(), KototokError> {
-        let alive_count = self
-            .internal_tokens
-            .iter()
-            .filter(|tok| tok.final_id.is_some())
-            .count() as u64;
-        if let Some(max_final_id) = self
-            .internal_tokens
-            .iter()
-            .filter_map(|tok| tok.final_id)
-            .max()
-            && u64::from(max_final_id) + 1 > alive_count + MAX_SPARSE_ID_GAP
-        {
+        let mut alive_count = 0;
+        let mut slots = 0;
+        for tok in &self.internal_tokens {
+            if let Some(id) = tok.final_id {
+                alive_count += 1;
+                slots = slots.max(u64::from(id) + 1);
+            }
+        }
+        Self::check_final_id_range(alive_count, slots)
+    }
+
+    pub(crate) fn check_final_id_range(alive_count: u64, slots: u64) -> Result<(), KototokError> {
+        if slots > alive_count + MAX_SPARSE_ID_GAP || slots > usize::MAX as u64 {
             return Err(KototokError::InvalidFormat(
                 "model token IDs are too sparse for the decode table".into(),
             ));
@@ -509,7 +549,7 @@ mod tests {
                 event(0),
                 VocabEvent::Prune {
                     target: 77,
-                    split_into: vec![1, 2],
+                    split_into: vec![1, 2].into_boxed_slice(),
                 },
                 event(2),
                 event(3),
@@ -529,10 +569,11 @@ mod tests {
                 },
             ],
             tagged_prunes: vec![(77, "drop-prune".into()), (88, "keep-prune".into())],
+            dp_cache: Default::default(),
         };
         model.events[1] = VocabEvent::Prune {
             target: 77,
-            split_into: vec![1, 2],
+            split_into: vec![1, 2].into_boxed_slice(),
         };
 
         let filtered = model.filtered_by_tags(&std::collections::HashSet::from([

@@ -1,0 +1,13 @@
+input: eval/global_68/train_slices_balanced/jpn_Jpan.txt
+output: target/ja-worker/jpn_Jpan.filtered.verify.txt
+blocklist_files: 3
+blocklist_rows_total_no_dedup: 9395
+blocklist_rows_nonempty_unique: 6573
+blocklist_rows_empty: 4
+blocklist_rows_duplicate: 2818
+automaton_nodes: 644422
+lines_in: 935744
+lines_out: 862364
+lines_dropped_exact_overlap: 73380
+bytes_in_exact: 142002030
+bytes_out_exact: 110453142

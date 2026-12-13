@@ -1,0 +1,10 @@
+model: models/kototok_ja_dp262k.ktok2
+active_vocab: 262144
+total_internal_tokens: 262144
+invalid_utf8_learned_tokens: 0
+pruned_tokens: 0
+jnli: rows=4868 chars=110543 ids=39778 chars_per_token=2.778998 roundtrip_failures=0 encode_errors=0 max_row_chars=69 max_row_ids=30
+jsts: rows=2914 chars=67518 ids=24038 chars_per_token=2.808803 roundtrip_failures=0 encode_errors=0 max_row_chars=79 max_row_ids=31
+combined: rows=7782 chars=178061 ids=63816 chars_per_token=2.790225 roundtrip_failures=0 encode_errors=0 max_row_chars=79 max_row_ids=31
+prose_single_document: rows=1 chars=136130 ids=59127 chars_per_token=2.302332 roundtrip_failures=0 encode_errors=0 max_row_chars=136130 max_row_ids=59127
+elapsed_secs: 0.123

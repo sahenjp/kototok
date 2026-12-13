@@ -235,7 +235,7 @@ Phase 1 では `Kanji -> Hiragana` ペアのスコアを `f(l,r) * NPMI(l,r)^e`�
 
 ---
 
-## 6. 多言語 `global` 拡張・階層フォールバック Phase-2・汎用 6 形式入出力
+## 6. 多言語 `global` 拡張・階層フォールバック Phase-2・汎用 7 形式入出力
 
 ### 6.1 多言語文字種 DFA と句読点境界 (`global` プリセット)
 
@@ -255,7 +255,149 @@ Phase 1 では `Kanji -> Hiragana` ペアのスコアを `f(l,r) * NPMI(l,r)^e`�
 また語彙初期化時（`crates/kototok-train/src/vocab_init.rs`）に `seed_unicode_symbols = true`（`global` プリセット既定・語彙予算 16,000 以上）を有効化すると、絵文字・国旗（Regional Indicator）・ZWJ/異体字セレクタ・結合ダイアクリティカルマーク・罫線・数式記号の主要 17 Unicode ブロックを `AtomicChar` として事前確保し、稀な絵文字や Zalgo テキストが 4 個の生 `ByteFallback` トークンへ分解されるのを防ぐ（UTF-8 原子性不変条件 `invalid_utf8_learned_tokens == 0` を保持）。
 トレーナー実装（`crates/kototok-train/src/trainer.rs`）では Phase-1 の終了後に Phase-1 用の作業メモリを解放してから Phase-2 を集計し、シンボル列のインプレース更新と Phase-2 単発ペア事前除外を組み合わせることで、286MB・264k 語彙の学習を 4 スレッド約 36〜50 秒・ピーク RSS 1.86 GiB（スワップ 0 KiB）、1.03GB コーパスを 104.1 秒で完走する。
 
-### 6.3 汎用 6 形式入出力 (`crates/kototok-core/src/formats/`)
+### 6.3 汎用 7 形式入出力 (`crates/kototok-core/src/formats/`)
 
-`Model::load_auto` / `Model::save_auto` は、`.ktok`・kototok JSON（`json`）・Hugging Face `tokenizer.json`（`hf`）・Hugging Face ディレクトリ（`hf-dir`）・OpenAI `.tiktoken`（`tiktoken`）・GPT-2 形式（`bpe`）の 6 形式を統一的に扱う。
+`Model::load_auto` / `Model::save_auto` は、`.ktok`（`ktok`）・KTOK v2 `.ktok2`（`ktok-v2`）・kototok JSON（`json`）・Hugging Face `tokenizer.json`（`hf`）・Hugging Face ディレクトリ（`hf-dir`）・OpenAI `.tiktoken`（`tiktoken`）・GPT-2 形式（`bpe`）の 7 形式を統一的に扱う。
+
+`ModelFormat`（`crates/kototok-core/src/formats/mod.rs`）は次の別名を受け付け、保存先の拡張子・ディレクトリ判定で形式を推論する。
+
+| 形式名 | 別名 | 保存先の判定 |
+| --- | --- | --- |
+| `ktok` | `bin`, `binary` | 既定（上記以外の拡張子・拡張子なし） |
+| `ktok-v2` | `ktok2`, `binary-v2` | `*.ktok2`, `*.ktokv2` |
+| `json` | `kototok-json`, `ktok-json` | `*.json` |
+| `hf` | `hf-json`, `huggingface`, `tokenizer.json` | `tokenizer.json`, `*.hf.json` |
+| `hf-dir` | `huggingface-dir` | 既存ディレクトリ、または `--format hf-dir` |
+| `tiktoken` | — | `*.tiktoken` |
+| `bpe` | `bpe-files`, `gpt2` | `--format bpe`（`vocab.json` + `merges.txt` ディレクトリ） |
+
+`.ktok` と `.ktok2` は同じ `KTOK` ヘッダと `Model` を共有するため、読み込み・自動判定はどちらの版番号でも成立する（§7）。
 Hugging Face 形式の書き出しでは、UTF-8 原子文字の中間バイト列と PickyBPE 剪定済み祖先を ByteLevel BPE 語彙として補完し、密な ID 空間（`0..V-1`）および `AsymScript` / `StrictScript` / `StandardGpt` + `global` フラグを反映した `pre_tokenizer` 正規表現を出力する。これにより、Hugging Face `tokenizers` ランタイムと kototok 再読込の双方で完全可逆エンコードを再現できる。
+
+---
+
+## 7. 永続化コンテナ仕様: `.ktok` (v1 JSON) と KTOK v2 (`.ktok2`)
+
+実装は `crates/kototok-core/src/binary.rs`、版定数は `crates/kototok-core/src/model.rs`（`KTOK_MAGIC = b"KTOK"`, `KTOK_FORMAT_VERSION = 1`, `KTOK_FORMAT_VERSION_V2 = 2`）にある。v1 と v2 は**同じ 16 バイト・ヘッダと同じ `Model` を共有し、ペイロードの符号化だけが異なる**。したがって `.ktok` と `.ktok2` は相互に読み込み可能で、`Model::load_auto` / `detect_format` は拡張子ではなくヘッダの版番号で版を判定する。
+
+### 7.1 共通ヘッダ (16 バイト, little-endian)
+
+| オフセット | 幅 | 内容 |
+| --- | --- | --- |
+| `[0..4)` | 4 | マジック `KTOK` |
+| `[4..8)` | `u32` | コンテナ版（`1` = v1 JSON ペイロード、`2` = v2 固定レイアウト・バイナリ） |
+| `[8..16)` | `u64` | ペイロード長（バイト） |
+| `[16..)` | — | ペイロード本体 |
+
+読み込みは次の順で検査し、いずれも `KototokError::InvalidFormat` を返して panic しない。
+
+1. 16 バイト未満 → `file too short for KTOK header`
+2. マジック不一致 → `missing KTOK magic header`
+3. 版が `1`/`2` 以外 → `unsupported KTOK format version {v}`
+4. 宣言長 > 実長 → `truncated KTOK payload`、宣言長 < 実長 → `trailing bytes after KTOK payload`
+5. ペイロード復元後、版に依らず `validate_final_id_sparsity()`（最終 ID 空間の疎性検査）
+
+### 7.2 v1 ペイロード（後方互換）
+
+v1 のペイロードは `Model` の serde JSON 表現そのもので、`serde_json::from_slice` で復元する。`.ktok` の書き出し（`Model::save_binary`, `ModelFormat::Ktok`）は現在もこの形式を出力するため、既存モデルと既存ツールは無変換で動き続ける。
+
+### 7.3 v2 ペイロード（固定レイアウト）
+
+v2 は同一の `Model` を可変長 JSON ではなく固定長レコード列で表現する。`string` は「長さ `u32` + UTF-8 本体」、`bool` は `0`/`1` の `u8`、整数はすべて little-endian。
+
+| 順序 | フィールド | 型 |
+| --- | --- | --- |
+| 1 | `metadata.name` | `string` |
+| 2 | `metadata.version` | `u32` |
+| 3 | `metadata.vocab_size` | `u64` |
+| 4 | `metadata.phase1_vocab_size` | `u64` |
+| 5 | `metadata.phase2_start_rank` | `u32` |
+| 6 | `metadata.pruned_count` | `u64` |
+| 7 | `metadata.invalid_utf8_learned_tokens` | `u64` |
+| 8 | `metadata.train_notes` | `string` |
+| 9 | `metadata.strict_opt_in` | `bool` |
+| 10 | `pretok.mode` | `u8`（`0`=`AsymScript`, `1`=`StrictScript`, `2`=`StandardGpt`） |
+| 11 | `pretok.byte_mode` | `u8`（`0`=`Utf8Atomic`, `1`=`RawBytes`） |
+| 12 | `pretok.attach_ascii_leading_space` | `bool` |
+| 13 | `pretok.max_digit_run` | `u64` |
+| 14 | `pretok.max_chunk_chars` | `u64` |
+| 15 | `pretok.max_segment_chunks` | `u64` |
+| 16 | `pretok.multilingual_scripts` | `bool` |
+| 17 | `pretok.attach_space_to_punct` | `bool` |
+| 18 | 特殊トークン数 $n$、続いて $n \times$ (`string` text, `u32` id) | `u32` |
+| 19 | 内部トークン数と、トークン・バイトブロブ長 | `u32`, `u32` |
+| 20 | 内部トークン固定レコード $n \times 16$ バイト、続いてバイトブロブ | — |
+| 21 | イベント数と、prune 分割ブロブ長（バイト） | `u32`, `u32` |
+| 22 | イベント固定レコード $m \times 16$ バイト、続いて分割ブロブ（`u32` ID 列） | — |
+| 23 | `tag_ranges` 件数、続いて (u32 start, u32 end, string tag) | `u32` |
+| 24 | `tagged_prunes` 件数、続いて (u32 target, string tag) | `u32` |
+| 25 | DP 用の圧縮トライ（省略可） | `DPT1`、ノード数 $k$（`u32`）、$k$ 件の 12 バイトレコード、$k$ バイトの辺ラベル列 |
+
+項目 25 もヘッダのペイロード長に含める。各レコードには、最初の子の位置、参照する内部トークンの配列添字、接頭辞のバイト長を `u32` で順に記録する。ノードを幅優先に並べ、次のレコードの子の開始位置を現在の子の範囲の終端とする。最後のノードでは $k$ を終端とする。接頭辞長 0 はトークン全体を表す。根のレコードは `(1, u32::MAX, 0)`、ラベルは 0 とする。
+
+従来の項目 24 までのファイルも読み込める。未知の末尾データ、長さや添字の不整合は拒否する。
+
+**内部トークン固定レコード（16 バイト）**
+
+| 幅 | 内容 |
+| --- | --- |
+| `u32` | `internal_id` |
+| `u32` | `final_id`（PickyBPE で剪定済みなら `u32::MAX`） |
+| `u32` | バイトブロブ先頭からの `byte_offset` |
+| `u32` | `(kind << 24) | byte_len` |
+
+`kind` は `0`=`Ascii`, `1`=`ByteFallback`, `2`=`Special`, `3`=`AtomicChar`, `4`=`MergedPhase1`, `5`=`MergedPhase2`。`byte_len` は下位 24 ビットに収める（1 トークン 16 MiB 未満。書き出し時も超過は `InvalidFormat`）。ブロブは全トークンのバイト列を同一順で連結したもので、`byte_offset + byte_len` が各レコードの範囲になる。
+
+**イベント固定レコード（16 バイト）**
+
+| 種別 | 4 ワードの内容 |
+| --- | --- |
+| `Merge` (`0`) | `0`, `left`, `right`, `result` |
+| `Prune` (`1`) | `1`, `target`, `split_offset`, `split_count` |
+
+`split_offset` は分割ブロブ先頭からのバイト位置で、イベント順に `split_count × 4` ずつ加算される。これにより §3.3 の時系列イベント列（`Merge` / `Prune`）が**配列順 = ランク順**のまま固定長で保存され、`tag_ranges` の添字（イベント区間）も v1 と同一意味を保つ。
+
+### 7.4 読み込み: 検証つき・並列・版非依存
+
+1. **境界先行検査**: `Reader::take(len)` は切り出す前に残量を検査する。テーブル件数は `Reader::count(min_entry_bytes)` が $n \times$ 最小レコード長 $\le$ 残量 を先に確かめるため、件数だけ巨大な破損ファイルでも過大な `Vec::with_capacity` を確保しない。
+2. **固定長並列デコード**: 内部トークン表とイベント表は互いに独立で、各レコードが 16 バイト境界に固定されているため、境界検査つきスライスだけで復元できる。件数が 16,384 未満なら逐次、以上なら `available_parallelism().min(8)` 個のワーカーで範囲を分割し、内部トークン表とイベント表をさらに 2 スレッドで並行処理する（範囲が互いに素なので生ポインタ書き込みで共有し、途中失敗時は書き込み済み前置長のみ drop する）。
+3. **実験的 v2 への互換**: 最初期の v2 ライタは可変長レイアウト（トークン = `id`, 長さ + バイト列, `kind`, final-id 有無, 続く `final_id`、イベント = `kind` タグ直後に分割表の即値）を出力していた。`decode_v2_payload` は固定長パーサを先に試し、失敗した場合のみ `decode_v2_payload_legacy` のシーケンシャル・スキャンにフォールバックする（両方失敗時は固定長側のエラーを返す）。
+4. **自動判定**: `detect_file` はマジック `KTOK` の 4 バイトに続く版が `2` なら `ktok-v2`、それ以外は `ktok` と判定する。`.ktok2` / `.ktokv2` 拡張子は保存時の形式推論（`ModelFormat::infer_from_save_path`）にのみ使う。
+
+---
+
+## 8. `dp` エンコーダ: 語彙上の厳密最小トークン DP
+
+実装は `crates/kototok-core/src/dp.rs`（バイト・トライと DP）と `crates/kototok-core/src/encode.rs`（`EncodeMode`, `encode_dp`）。`EncodeMode` は `Bpe`（既定・§3.3 の時系列イベント再生）と `MinTokenDp`（表示名 `dp`）の 2 種で、CLI の `--mode dp` が後者を選ぶ。
+
+`dp` は**分割ポリシーではなくエンコーダ**である。`--mode dp` を指定しても `strict`/`compress`/`--tags` の分割設定は変えず既定の分割のまま（`EncodePolicyArgs::policy()` が `dp` を取り除く）。実際に符号化する `encode` と `bench` だけが `--mode` の候補に `dp` を持ち、`decode`・`train`・`export`・`inspect`・`refine` は分割ポリシーのみを受け付ける。
+
+### 8.1 生存最終語彙のバイト・トライ
+
+1. `final_id` を持つ空でないトークンをすべて集め、バイト列昇順 → ID 昇順で整列し、同一バイト列は最小 ID へ畳む（AsymScript-BPE では小さい ID ほど高頻度の早期マージなので、タイブレークが「より基本的なトークンを優先」になる）。
+2. 分岐も終端もない区間は 1 本の辺にまとめる。子を先頭バイト順に並べ、256 個なら直接参照、8〜255 個なら二分探索、それ未満なら線形探索で選ぶ。残りのバイトは参照先のトークンと照合する。
+3. 初回の `dp` 呼び出し時に、`Tokenizer` は v2 に保存されたトライの全経路と終端をタグ選択後の語彙と照合する。一致すればそのまま使い、トライがない場合や語彙と一致しない場合は新たに構築する。
+
+### 8.2 最小トークン DP
+
+セグメント（後述）のバイト列 $seg$、長さ $n = |seg|$ に対し、`dp[0] = 0`、それ以外を到達不能で初期化し、$i$ を昇順に見る。
+
+$$\text{dp}[i + \ell] = \min\bigl(\text{dp}[i + \ell],\; \text{dp}[i] + 1\bigr) \quad \text{（} i \text{ から始まり長さ } \ell \text{ で終わる語彙トークンすべて）}$$
+
+- 到達不能な $i$ は読み飛ばし、各 $i$ からはトライを辺ごとにたどり、**その位置で終わる全トークン**を候補にする。
+- 同点（`dp` 値が等しい）ときは終端トークン ID が小さい方を残す。
+- 復元は終端から `prev` を辿り、選んだトークン列を反転して出力する。
+- 作業配列（`counts` / `prev` / `toks`）はスレッドローカルの `RefCell` に持つので、呼び出しごとの確保はない。
+
+### 8.3 セグメント境界とフォールバック
+
+- セグメントは**イベント再生経路の Phase 2 ウィンドウと同一**（ハード境界 `hard_break_after`、または `max_segment_chunks = 64` チャンクで区切る）。したがって `dp` はモデルが絶対と宣言したハード境界を跨がない一方、セグメント内では Phase 2 のソフト境界を跨いだ最適タイルを選べる。
+- 語彙がセグメントを 1 バイトも覆えない場合（生存トークンに無いバイト）は `encode_min_tokens` が `false` を返し、**そのセグメントだけ**イベント再生へ戻す。これにより `dp` は任意のモデルに対して全域関数であり続ける。
+
+### 8.4 保証と代償
+
+1. **トークン数はイベント再生以下**: タイルは到達可能な語彙上の厳密最小なので、同じセグメントの再生結果より多くなることはない。`encode.rs` の property test が任意の Unicode 入力で `dp.len() <= bpe.len()` を検査する。
+2. **無損失**: 選ばれたトークンのバイト列を連結するとセグメントのバイト列に一致するため `decode(encode_dp(s)) == s`。同じ property test が往復一致を検査する。
+3. **速度**: 1 セグメントあたり $O(L \cdot K)$（$L$ = セグメント長、$K$ = 最長トークンのバイト長）。§2.3 のガードにより $L \le 64 \times 128$ で定数上界、全体は $O(N)$。ただし各位置でトライを降りるため、既定のイベント再生よりは遅い。
+4. **形態素境界は保証しない**: `dp` はトークン数だけを最小化する。学習時に ACSG / BEG が語彙へ入れなかった「名詞+助詞」は `dp` でも復活しないが、語彙に残っている過結合トークンは `dp` が好んで使うことがある。境界品質を優先する用途では既定の `Bpe` を使い、`dp` は日本語圧縮を最優先する opt-in 経路（`models/kototok_ja_dp262k.ktok2` など）に限る。
+5. **公開範囲**: `EncodeMode::MinTokenDp` は `encode_with_mode` / `encode_with_offsets_mode` / `tokenize_pieces_mode` から選べる。Python バインディング（`kototok-py`）は既定の `Bpe` 経路のみを公開する。

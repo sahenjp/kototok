@@ -568,7 +568,9 @@ fn import_bpe(
 
     for token in added_tokens {
         if let Some(&iid) = used_ids.get(&token.id) {
-            if builder.model.internal_tokens[iid as usize].bytes != token.content.as_bytes() {
+            if builder.model.internal_tokens[iid as usize].bytes.as_slice()
+                != token.content.as_bytes()
+            {
                 return Err(invalid(format!(
                     "added token {:?} conflicts with vocabulary ID {}",
                     token.content, token.id
@@ -652,7 +654,7 @@ pub(super) fn build_export(model: &Model, added_tokens: bool) -> Result<BpeExpor
         if model.internal_tokens.iter().any(|token| {
             token.kind != TokenKind::Special
                 && token.final_id.is_some_and(|final_id| final_id != *id)
-                && token.bytes == content.as_bytes()
+                && token.bytes.as_slice() == content.as_bytes()
         }) {
             return Err(invalid(format!(
                 "special token {content:?} conflicts with an ordinary vocabulary token"

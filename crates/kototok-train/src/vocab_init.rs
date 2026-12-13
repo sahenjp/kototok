@@ -7,7 +7,7 @@
 //! codepoint, and capped so `256 + specials + atomic_chars <= vocab_size`;
 //! rare chars not selected still encode via `ByteFallback` bytes.
 
-use kototok_core::{ByteMode, InternalToken, TokenKind};
+use kototok_core::{ByteMode, InternalToken, TokenKind, token_bytes};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::config::TrainConfig;
@@ -59,7 +59,7 @@ pub fn init_tokens(
     for b in 0..256u32 {
         tokens.push(InternalToken {
             internal_id: b,
-            bytes: vec![b as u8],
+            bytes: token_bytes(&[b as u8]),
             kind: if b < 128 {
                 TokenKind::Ascii
             } else {
@@ -72,7 +72,7 @@ pub fn init_tokens(
         let internal_id = tokens.len() as u32;
         tokens.push(InternalToken {
             internal_id,
-            bytes: s.clone().into_bytes(),
+            bytes: token_bytes(s.as_bytes()),
             kind: TokenKind::Special,
             final_id: Some(internal_id),
         });
@@ -111,7 +111,7 @@ pub fn init_tokens(
             let mut buf = [0u8; 4];
             tokens.push(InternalToken {
                 internal_id,
-                bytes: ch.encode_utf8(&mut buf).as_bytes().to_vec(),
+                bytes: token_bytes(ch.encode_utf8(&mut buf).as_bytes()),
                 kind: TokenKind::AtomicChar,
                 final_id: Some(internal_id),
             });

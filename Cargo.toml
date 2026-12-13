@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/kototok-core",
+    "crates/kototok-cuda",
     "crates/kototok-train",
     "crates/kototok-cli",
     "crates/kototok-py",

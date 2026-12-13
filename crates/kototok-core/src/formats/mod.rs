@@ -22,6 +22,7 @@ use crate::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ModelFormat {
     Ktok,
+    KtokV2,
     KototokJson,
     HfJson,
     HfDir,
@@ -33,6 +34,7 @@ impl fmt::Display for ModelFormat {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Ktok => "ktok",
+            Self::KtokV2 => "ktok-v2",
             Self::KototokJson => "json",
             Self::HfJson => "hf",
             Self::HfDir => "hf-dir",
@@ -48,6 +50,7 @@ impl FromStr for ModelFormat {
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value.to_ascii_lowercase().as_str() {
             "ktok" | "bin" | "binary" => Ok(Self::Ktok),
+            "ktok-v2" | "ktok2" | "binary-v2" => Ok(Self::KtokV2),
             "json" | "kototok-json" | "ktok-json" => Ok(Self::KototokJson),
             "hf" | "hf-json" | "huggingface" | "tokenizer.json" => Ok(Self::HfJson),
             "hf-dir" | "huggingface-dir" => Ok(Self::HfDir),
@@ -70,7 +73,9 @@ impl ModelFormat {
                 return Self::HfJson;
             }
         }
-        if has_extension(path, "tiktoken") {
+        if has_extension(path, "ktok2") || has_extension(path, "ktokv2") {
+            Self::KtokV2
+        } else if has_extension(path, "tiktoken") {
             Self::Tiktoken
         } else if has_extension(path, "json") {
             Self::KototokJson
@@ -98,7 +103,7 @@ impl Model {
     ) -> Result<Self, KototokError> {
         let path = path.as_ref();
         match format {
-            ModelFormat::Ktok => Self::load_binary(path),
+            ModelFormat::Ktok | ModelFormat::KtokV2 => Self::load_binary(path),
             ModelFormat::KototokJson => Self::load_json(path),
             ModelFormat::HfJson => Self::load_hf_json(path),
             ModelFormat::HfDir => Self::load_hf_json(path.join("tokenizer.json")),
@@ -121,6 +126,7 @@ impl Model {
     ) -> Result<(), KototokError> {
         match format {
             ModelFormat::Ktok => self.save_binary(path),
+            ModelFormat::KtokV2 => self.save_binary_v2(path),
             ModelFormat::KototokJson => self.save_json(path),
             ModelFormat::HfJson => self.save_hf_json(path),
             ModelFormat::HfDir => self.save_hf_dir(path),
@@ -134,18 +140,17 @@ pub(crate) fn load_auto(path: &Path) -> Result<Model, KototokError> {
     if path.is_dir() {
         return Model::load_with_format(path, detect_directory(path)?);
     }
-    let bytes = fs::read(path)?;
-    match detect_file(path, &bytes)? {
-        ModelFormat::Ktok => Model::from_binary_bytes(&bytes),
+    crate::binary::load_model_bytes(path, |bytes| match detect_file(path, bytes)? {
+        ModelFormat::Ktok | ModelFormat::KtokV2 => Model::from_binary_bytes(bytes),
         ModelFormat::KototokJson => {
-            let model: Model = serde_json::from_slice(&bytes)?;
+            let model: Model = serde_json::from_slice(bytes)?;
             model.validate_final_id_sparsity()?;
             Ok(model)
         }
-        ModelFormat::HfJson => Model::from_hf_json_bytes(&bytes),
-        ModelFormat::Tiktoken => tiktoken::from_bytes(&bytes),
+        ModelFormat::HfJson => Model::from_hf_json_bytes(bytes),
+        ModelFormat::Tiktoken => tiktoken::from_bytes(bytes),
         ModelFormat::HfDir | ModelFormat::BpeFiles => unreachable!("file format detection"),
-    }
+    })
 }
 
 fn has_extension(path: &Path, extension: &str) -> bool {
@@ -168,6 +173,9 @@ fn detect_directory(path: &Path) -> Result<ModelFormat, KototokError> {
 
 fn detect_file(path: &Path, bytes: &[u8]) -> Result<ModelFormat, KototokError> {
     if bytes.starts_with(&KTOK_MAGIC) {
+        if bytes.len() >= 8 && u32::from_le_bytes(bytes[4..8].try_into().unwrap()) == 2 {
+            return Ok(ModelFormat::KtokV2);
+        }
         return Ok(ModelFormat::Ktok);
     }
     if bytes.trim_ascii_start().starts_with(b"{") {
@@ -240,7 +248,7 @@ impl ImportedModel {
                 internal_tokens: (0..=u8::MAX)
                     .map(|byte| InternalToken {
                         internal_id: u32::from(byte),
-                        bytes: vec![byte],
+                        bytes: crate::model::token_bytes(&[byte]),
                         kind: if byte.is_ascii() {
                             TokenKind::Ascii
                         } else {
@@ -252,6 +260,7 @@ impl ImportedModel {
                 events: Vec::new(),
                 tag_ranges: Vec::new(),
                 tagged_prunes: Vec::new(),
+                dp_cache: Default::default(),
             },
             next_id: max_id.map_or(0, |id| u64::from(id) + 1),
         }
@@ -273,7 +282,7 @@ impl ImportedModel {
             .map_err(|_| invalid("too many internal tokens"))?;
         self.model.internal_tokens.push(InternalToken {
             internal_id,
-            bytes,
+            bytes: crate::model::token_bytes(&bytes),
             kind,
             final_id: Some(final_id),
         });
@@ -365,6 +374,7 @@ mod tests {
     fn format_aliases_and_save_inference() {
         for (format, aliases) in [
             (ModelFormat::Ktok, &["ktok", "bin", "binary"][..]),
+            (ModelFormat::KtokV2, &["ktok-v2", "ktok2", "binary-v2"]),
             (
                 ModelFormat::KototokJson,
                 &["json", "kototok-json", "ktok-json"],
@@ -385,6 +395,7 @@ mod tests {
         assert!("unigram".parse::<ModelFormat>().is_err());
         for (name, format) in [
             ("test.KTOK", ModelFormat::Ktok),
+            ("test.KTOK2", ModelFormat::KtokV2),
             ("no-extension", ModelFormat::Ktok),
             ("test.unknown", ModelFormat::Ktok),
             ("test.JSON", ModelFormat::KototokJson),
@@ -416,6 +427,7 @@ mod tests {
         let expected = Tokenizer::from_model(model.clone()).unwrap();
         for (name, format) in [
             ("test.ktok", ModelFormat::Ktok),
+            ("test.ktok2", ModelFormat::KtokV2),
             ("test.json", ModelFormat::KototokJson),
             ("test.hf.json", ModelFormat::HfJson),
             ("hf", ModelFormat::HfDir),
@@ -434,7 +446,10 @@ mod tests {
             assert_eq!(Model::detect_format(&path).unwrap(), format);
             let loaded = Model::load_auto(&path).unwrap();
             assert_eq!(loaded, Model::load_with_format(&path, format).unwrap());
-            if matches!(format, ModelFormat::Ktok | ModelFormat::KototokJson) {
+            if matches!(
+                format,
+                ModelFormat::Ktok | ModelFormat::KtokV2 | ModelFormat::KototokJson
+            ) {
                 assert_eq!(loaded, model);
             }
             let tokenizer = Tokenizer::from_model(loaded).unwrap();
@@ -544,7 +559,7 @@ mod tests {
         builder.push_merge(japan, third, bad);
         builder.model.events.push(VocabEvent::Prune {
             target: bad,
-            split_into: vec![japan, third],
+            split_into: vec![japan, third].into_boxed_slice(),
         });
 
         let ab = builder
@@ -556,7 +571,7 @@ mod tests {
         builder.push_merge(ab, 99, abc);
         builder.model.events.push(VocabEvent::Prune {
             target: ab,
-            split_into: vec![97, 98],
+            split_into: vec![97, 98].into_boxed_slice(),
         });
         let duplicate = add(&mut builder, "abc", TokenKind::MergedPhase1);
         let hole = builder.model.internal_tokens[duplicate as usize]
