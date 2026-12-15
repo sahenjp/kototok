@@ -7,6 +7,7 @@ pub mod pretok;
 pub mod script;
 
 mod dp;
+mod word;
 
 pub use encode::{EncodeMode, Tokenizer};
 pub use formats::ModelFormat;

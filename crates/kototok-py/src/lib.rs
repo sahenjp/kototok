@@ -2,6 +2,7 @@
 //!
 //! Exposes `kototok.Tokenizer` (load/encode/decode) and `kototok.train(...)`.
 
+use std::path::Path;
 use std::str::FromStr;
 
 use kototok_core::{Model, ModelFormat, Tokenizer as CoreTokenizer};
@@ -36,11 +37,10 @@ impl PyTokenizer {
         if let Some(tags) = tags {
             let set: std::collections::HashSet<String> = tags.into_iter().collect();
             model = model.filtered_by_tags(&set);
-        } else if mode.is_none() {
-            model = model.with_default_segmentation();
-        } else {
+        } else if mode == Some("strict") {
             model.metadata.strict_opt_in = false;
         }
+        // The core keeps opt-in layers for word mode while preserving default BPE IDs.
         let inner = CoreTokenizer::from_model(model).map_err(to_value_err)?;
         Ok(Self { inner })
     }
@@ -48,6 +48,12 @@ impl PyTokenizer {
     /// Encode `text` to final token ids.
     fn encode(&self, py: Python<'_>, text: &str) -> PyResult<Vec<u32>> {
         py.allow_threads(|| self.inner.encode(text))
+            .map_err(to_value_err)
+    }
+
+    /// Encode `text` to token ids using dynamic programming.
+    fn encode_dp(&self, py: Python<'_>, text: &str) -> PyResult<Vec<u32>> {
+        py.allow_threads(|| self.inner.encode_dp(text))
             .map_err(to_value_err)
     }
 
@@ -91,10 +97,19 @@ impl PyTokenizer {
         self.inner.decode_lossy(&ids)
     }
 
-    /// Alive vocabulary size.
+    /// Alive vocabulary size for the default segmentation policy.
     #[getter]
     fn vocab_size(&self) -> usize {
         self.inner.model().vocab_size()
+    }
+
+    /// One more than the maximum token ID reachable from `encode_word`.
+    ///
+    /// This can exceed `vocab_size` when strict opt-in refinement layers use
+    /// final IDs that the default segmentation policy disables.
+    #[getter]
+    fn word_vocab_size(&self) -> usize {
+        self.inner.word_vocab_size()
     }
 
     /// Save the model, inferring the format from `path` unless `format` is given.
@@ -103,15 +118,19 @@ impl PyTokenizer {
     /// Without `format`, a `.ktok2` path is saved as `ktok-v2`.
     #[pyo3(signature = (path, format = None))]
     fn save(&self, path: &str, format: Option<&str>) -> PyResult<()> {
-        if let Some(format) = format {
-            let format = ModelFormat::from_str(format).map_err(to_value_err)?;
-            self.inner
-                .model()
-                .save_with_format(path, format)
-                .map_err(to_value_err)
+        let format = match format {
+            Some(format) => ModelFormat::from_str(format).map_err(to_value_err)?,
+            None => ModelFormat::infer_from_save_path(Path::new(path)),
+        };
+        let model = if matches!(
+            format,
+            ModelFormat::Ktok | ModelFormat::KtokV2 | ModelFormat::KototokJson
+        ) {
+            self.inner.native_model()
         } else {
-            self.inner.model().save_auto(path).map_err(to_value_err)
-        }
+            self.inner.model()
+        };
+        model.save_with_format(path, format).map_err(to_value_err)
     }
 
     /// Save as a Hugging Face `tokenizer.json` file.
@@ -142,6 +161,30 @@ impl PyTokenizer {
             "kototok.Tokenizer(vocab_size={})",
             self.inner.model().vocab_size()
         )
+    }
+
+    /// Encode `text` in word mode and return token ids.
+    /// Opt-in layers are active unless restricted via tags or compress mode.
+    fn encode_word(&self, py: Python<'_>, text: &str) -> PyResult<Vec<u32>> {
+        py.allow_threads(|| {
+            self.inner
+                .encode_with_mode(text, kototok_core::EncodeMode::Word)
+        })
+        .map_err(to_value_err)
+    }
+
+    /// Encode `text` in word mode and return `(token_id, byte_start, byte_end)` tuples.
+    /// Opt-in layers are active unless restricted via tags or compress mode.
+    fn encode_word_with_offsets(
+        &self,
+        py: Python<'_>,
+        text: &str,
+    ) -> PyResult<Vec<(u32, usize, usize)>> {
+        py.allow_threads(|| {
+            self.inner
+                .encode_with_offsets_mode(text, kototok_core::EncodeMode::Word)
+        })
+        .map_err(to_value_err)
     }
 }
 

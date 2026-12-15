@@ -11,7 +11,7 @@ use std::cell::RefCell;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
@@ -67,6 +67,8 @@ pub enum EncodeMode {
     Bpe,
     /// Exact minimum-token dynamic programming over the final vocabulary.
     MinTokenDp,
+    /// Replay within dictionary-free word boundaries.
+    Word,
 }
 
 impl EncodeMode {
@@ -75,6 +77,7 @@ impl EncodeMode {
         match self {
             EncodeMode::Bpe => "bpe",
             EncodeMode::MinTokenDp => "dp",
+            EncodeMode::Word => "word",
         }
     }
 }
@@ -269,6 +272,16 @@ struct TokenIndex {
 }
 
 impl TokenIndex {
+    fn inverse(model: &Model, slots: usize) -> Vec<usize> {
+        let mut inverse = vec![usize::MAX; slots];
+        for (index, token) in model.internal_tokens.iter().enumerate() {
+            if let Some(id) = token.final_id {
+                inverse[id as usize] = index;
+            }
+        }
+        inverse
+    }
+
     fn build(model: &Model) -> Result<Self, KototokError> {
         let n_internal = model.internal_tokens.len();
         if n_internal < 256 {
@@ -311,12 +324,7 @@ impl TokenIndex {
                 "final token byte arena exceeds u32 offsets".into(),
             ));
         }
-        let mut final_to_internal = vec![usize::MAX; slots as usize];
-        for (idx, id) in internal_to_final.iter().enumerate() {
-            if let Some(id) = id {
-                final_to_internal[*id as usize] = idx;
-            }
-        }
+        let final_to_internal = Self::inverse(model, slots as usize);
 
         let mut char_to_id = FxHashMap::with_capacity_and_hasher(atomic_count, Default::default());
         for tok in model
@@ -442,10 +450,21 @@ impl EventIndex {
     }
 }
 
+type CompileLayers = Box<dyn FnOnce() -> Result<Tokenizer, KototokError> + Send + Sync>;
+
+/// The default policy removes opt-in events and graft IDs. Keep the original
+/// model for word mode without compiling a second set of merge tables until
+/// requested. Its inverse vocabulary is needed even for decode-only callers.
+struct WordLayers {
+    source_model: Arc<Model>,
+    final_to_internal: Vec<usize>,
+    compiled: LazyLock<Result<Tokenizer, KototokError>, CompileLayers>,
+}
+
 /// A compiled `kototok` tokenizer. Cheap to share: it is `Send + Sync` and
 /// keeps no mutable state, so `&Tokenizer` is safe across Rayon threads.
 pub struct Tokenizer {
-    model: Model,
+    model: Arc<Model>,
     char_to_id: FxHashMap<char, u32>,
     /// Phase-1 and Phase-2 `(left, right) -> (rank, result)` merge tables.
     merge_phase1: MergeTable,
@@ -458,6 +477,7 @@ pub struct Tokenizer {
     final_to_internal: Vec<usize>,
     /// Validate the v2 index or build a new one on the first DP encode.
     dp_trie: OnceLock<Arc<ByteTrie>>,
+    word_layers: Option<Box<WordLayers>>,
     phase2_start_rank: u32,
     has_phase2: bool,
     has_prunes: bool,
@@ -465,13 +485,42 @@ pub struct Tokenizer {
 }
 
 impl Tokenizer {
-    /// Compiles a `Model` using its default segmentation policy.
+    /// Compiles a `Model` using its default segmentation policy. Opt-in
+    /// refinements remain available to [`Tokenizer::encode_word`].
     pub fn from_model(model: Model) -> Result<Self, KototokError> {
-        Self::from_model_with_all_layers(model.with_default_segmentation())
+        if !model.metadata.strict_opt_in
+            || (model.tag_ranges.is_empty() && model.tagged_prunes.is_empty())
+        {
+            return Self::from_model_with_all_layers(model.with_default_segmentation());
+        }
+        let default = model.filtered_by_tags(&Default::default());
+        let mut tok = Self::from_model_with_all_layers(default)?;
+        model.validate_final_id_sparsity()?;
+        let source_model = Arc::new(model);
+        let slots = source_model
+            .internal_tokens
+            .iter()
+            .filter_map(|t| t.final_id)
+            .max()
+            .map_or(0, |id| id as usize + 1);
+        let final_to_internal = TokenIndex::inverse(&source_model, slots);
+        let compiled_model = Arc::clone(&source_model);
+        tok.word_layers = Some(Box::new(WordLayers {
+            source_model,
+            final_to_internal,
+            compiled: LazyLock::new(Box::new(move || {
+                Self::from_model_with_all_layers_shared(compiled_model)
+            })),
+        }));
+        Ok(tok)
     }
 
     /// Compiles a `Model` with all retained refinement layers enabled.
     pub fn from_model_with_all_layers(model: Model) -> Result<Self, KototokError> {
+        Self::from_model_with_all_layers_shared(Arc::new(model))
+    }
+
+    fn from_model_with_all_layers_shared(model: Arc<Model>) -> Result<Self, KototokError> {
         // On large models the token and event tables are independent scans.
         // Keep small compilations local to avoid paying for thread startup.
         let (tokens, events) = if model.events.len() >= 32_768 {
@@ -499,6 +548,7 @@ impl Tokenizer {
             internal_to_final: tokens.internal_to_final,
             final_to_internal: tokens.final_to_internal,
             dp_trie: OnceLock::new(),
+            word_layers: None,
             phase2_start_rank,
             has_phase2,
             has_prunes,
@@ -506,9 +556,31 @@ impl Tokenizer {
         })
     }
 
-    /// The underlying model.
+    /// The underlying model compiled with the default segmentation policy.
     pub fn model(&self) -> &Model {
-        &self.model
+        self.model.as_ref()
+    }
+
+    /// The model to use for native-format round-trips. For a default-loaded
+    /// strict opt-in model this retains the disabled refinement layers and
+    /// the opt-in policy metadata that [`Tokenizer::model`] intentionally
+    /// filters out of the default encoder.
+    pub fn native_model(&self) -> &Model {
+        self.word_layers
+            .as_ref()
+            .map_or(self.model.as_ref(), |layers| layers.source_model.as_ref())
+    }
+
+    /// One more than the maximum final ID reachable from [`Tokenizer::encode_word`].
+    ///
+    /// This can exceed the default vocabulary size when strict opt-in layers
+    /// use final IDs that the default policy disables.
+    pub fn word_vocab_size(&self) -> usize {
+        self.word_layers
+            .as_ref()
+            .map_or(self.final_to_internal.len(), |layers| {
+                layers.final_to_internal.len()
+            })
     }
 
     #[inline]
@@ -970,17 +1042,62 @@ impl Tokenizer {
         self.encode_final_ids(text)
     }
 
+    /// Replays the retained model layers within word-like spans. Whitespace
+    /// and punctuation cannot absorb adjacent words. The model still decides
+    /// how to split each span, including mixed kanji and kana.
+    ///
+    /// Includes opt-in refinements. Explicitly filtering a model by tags
+    /// before compilation limits word mode to the selected layers.
+    pub fn encode_word(&self, text: &str) -> Result<Vec<u32>, KototokError> {
+        if let Some(layers) = &self.word_layers {
+            return layers
+                .compiled
+                .as_ref()
+                .map_err(|e| KototokError::InvalidFormat(e.to_string()))?
+                .encode_word(text);
+        }
+        ENCODE_SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            let EncodeScratch { pts, segment } = &mut *scratch;
+            let mut out = Vec::with_capacity((text.len() / 4 + 8).min(RESERVE_CAP));
+            let cfg = &self.model.pretok;
+            for span in crate::word::spans(text) {
+                pretokenize_into(span, cfg, pts);
+                // The scanner has already sealed both edges. Keep internal
+                // apostrophes and decimal separators available to Phase 2.
+                for window in pts.chunks(cfg.max_segment_chunks.max(1)) {
+                    segment.clear();
+                    for pt in window {
+                        self.encode_phase1_internal_into(
+                            &span.as_bytes()[pt.start..pt.end],
+                            segment,
+                        )?;
+                    }
+                    self.append_phase2_final(segment, &mut out)?;
+                }
+            }
+            Ok(out)
+        })
+    }
+
     fn final_bytes(&self) -> FinalByteTable<'_> {
         FinalByteTable {
             tokens: &self.model.internal_tokens,
-            final_to_internal: &self.final_to_internal,
+            final_to_internal: self
+                .word_layers
+                .as_ref()
+                .map_or(&self.final_to_internal, |layers| &layers.final_to_internal),
         }
     }
 
     /// The lazily built byte trie over the alive final vocabulary.
     fn dp_trie(&self) -> &ByteTrie {
         self.dp_trie.get_or_init(|| {
-            let table = self.final_bytes();
+            // Word-only graft IDs are decodable, but must stay out of DP.
+            let table = FinalByteTable {
+                tokens: &self.model.internal_tokens,
+                final_to_internal: &self.final_to_internal,
+            };
             if let Some(trie) = &self.model.dp_cache.0
                 && trie.matches(&table)
             {
@@ -1062,6 +1179,7 @@ impl Tokenizer {
         match mode {
             EncodeMode::Bpe => self.encode_final_ids(text),
             EncodeMode::MinTokenDp => self.encode_dp_ids(text),
+            EncodeMode::Word => self.encode_word(text),
         }
     }
 
@@ -1491,6 +1609,192 @@ mod tests {
     }
 
     #[test]
+    fn word_keeps_strict_grafts_and_prunes_out_of_default_and_dp() {
+        let mut model = base_model(
+            vec![
+                merged(256, b"ab", TokenKind::MergedPhase1, true),
+                merged(257, b"cd", TokenKind::MergedPhase2, true),
+            ],
+            vec![
+                VocabEvent::Merge {
+                    left: 97,
+                    right: 98,
+                    result: 256,
+                },
+                VocabEvent::Prune {
+                    target: 256,
+                    split_into: Box::new([97, 98]),
+                },
+                VocabEvent::Merge {
+                    left: 99,
+                    right: 100,
+                    result: 257,
+                },
+            ],
+            2,
+        );
+        model.metadata.strict_opt_in = true;
+        model.tagged_prunes.push((256, "split".into()));
+        model.tag_ranges.push(crate::TagRange {
+            start: 2,
+            end: 3,
+            tag: "join".into(),
+        });
+        let tok = Tokenizer::from_model(model.clone()).unwrap();
+        let strict = Tokenizer::from_model_with_all_layers(model.clone()).unwrap();
+        let filtered = Tokenizer::from_model(model.with_default_segmentation()).unwrap();
+        let text = "ab cd";
+        assert_eq!(tok.encode(text).unwrap(), [256, 32, 99, 100]);
+        assert_eq!(filtered.encode_word(text).unwrap(), [256, 32, 99, 100]);
+        assert_eq!(strict.encode(text).unwrap(), [97, 98, 32, 257]);
+        let ids = tok.encode_word(text).unwrap();
+        assert_eq!(ids, strict.encode(text).unwrap());
+        assert_eq!(tok.decode(&ids).unwrap(), text);
+        assert_eq!(
+            tok.encode_with_offsets_mode(text, EncodeMode::Word)
+                .unwrap(),
+            [(97, 0, 1), (98, 1, 2), (32, 2, 3), (257, 3, 5)]
+        );
+        assert_eq!(
+            tok.tokenize_pieces_mode(text, EncodeMode::Word).unwrap(),
+            ["a", "b", " ", "cd"]
+        );
+        assert_eq!(tok.encode_dp(text).unwrap(), [256, 32, 99, 100]);
+        assert_eq!(tok.encode(text).unwrap(), [256, 32, 99, 100]);
+    }
+
+    #[test]
+    fn word_vocab_size_covers_opt_in_grafts_and_native_model_roundtrip() {
+        let mut model = base_model(
+            vec![merged(256, b"zz", TokenKind::MergedPhase2, true)],
+            vec![VocabEvent::Merge {
+                left: 122,
+                right: 122,
+                result: 256,
+            }],
+            0,
+        );
+        model.metadata.strict_opt_in = true;
+        model.tag_ranges.push(crate::TagRange {
+            start: 0,
+            end: 1,
+            tag: "join".into(),
+        });
+
+        let tok = Tokenizer::from_model(model).unwrap();
+        assert_eq!(tok.model().vocab_size(), 256);
+        assert_eq!(tok.encode("zz").unwrap(), [122, 122]);
+        assert_eq!(tok.encode_word("zz").unwrap(), [256]);
+        assert_eq!(tok.word_vocab_size(), 257);
+        assert!(tok.encode_word("zz").unwrap()[0] >= tok.model().vocab_size() as u32);
+
+        let native = tok.native_model();
+        assert!(native.metadata.strict_opt_in);
+        assert_eq!(native.tag_ranges.len(), 1);
+        assert_eq!(native.events.len(), 1);
+        let json = serde_json::to_string(native).unwrap();
+        let roundtrip: Model = serde_json::from_str(&json).unwrap();
+        assert!(roundtrip.metadata.strict_opt_in);
+        assert_eq!(roundtrip.tag_ranges.len(), 1);
+        let reloaded = Tokenizer::from_model(roundtrip).unwrap();
+        assert_eq!(reloaded.encode("zz").unwrap(), [122, 122]);
+        assert_eq!(reloaded.encode_word("zz").unwrap(), [256]);
+        assert_eq!(reloaded.word_vocab_size(), 257);
+    }
+
+    #[test]
+    fn word_seals_both_merge_phases_and_preserves_japanese() {
+        let mut model = base_model(
+            vec![
+                merged(256, b" b", TokenKind::MergedPhase1, true),
+                merged(257, b"a b", TokenKind::MergedPhase2, true),
+                merged(258, b",b", TokenKind::MergedPhase2, true),
+                atomic(259, "書"),
+                atomic(260, "く"),
+                merged(261, "書く".as_bytes(), TokenKind::MergedPhase2, true),
+                merged(262, "a書く".as_bytes(), TokenKind::MergedPhase2, true),
+            ],
+            vec![
+                VocabEvent::Merge {
+                    left: 32,
+                    right: 98,
+                    result: 256,
+                },
+                VocabEvent::Merge {
+                    left: 97,
+                    right: 256,
+                    result: 257,
+                },
+                VocabEvent::Merge {
+                    left: 44,
+                    right: 98,
+                    result: 258,
+                },
+                VocabEvent::Merge {
+                    left: 259,
+                    right: 260,
+                    result: 261,
+                },
+                VocabEvent::Merge {
+                    left: 97,
+                    right: 261,
+                    result: 262,
+                },
+            ],
+            1,
+        );
+        model.pretok.mode = crate::PreTokenizerMode::StrictScript;
+        let tok = Tokenizer::from_model(model).unwrap();
+        assert_eq!(tok.encode("a b,b").unwrap(), [257, 258]);
+        assert_eq!(tok.encode_word("a b,b").unwrap(), [97, 32, 98, 44, 98]);
+        assert_eq!(tok.encode("a書く").unwrap(), [262]);
+        assert_eq!(tok.encode_word("a書く").unwrap(), [97, 261]);
+        assert!(tok.encode_word("").unwrap().is_empty());
+    }
+
+    #[test]
+    fn word_allows_internal_apostrophes_and_decimal_points_in_phase_two() {
+        let mut model = base_model(vec![], vec![], 0);
+        for (id, left, right, bytes) in [
+            (256, 73, 39, &b"I'"[..]),
+            (257, 256, 109, b"I'm"),
+            (258, 49, 46, b"1."),
+            (259, 258, 53, b"1.5"),
+        ] {
+            model
+                .internal_tokens
+                .push(merged(id, bytes, TokenKind::MergedPhase2, true));
+            model.events.push(VocabEvent::Merge {
+                left,
+                right,
+                result: id,
+            });
+        }
+        model.metadata.vocab_size = model.internal_tokens.len();
+        let tok = Tokenizer::from_model(model).unwrap();
+        assert_eq!(tok.encode_word("I'm 1.5").unwrap(), [257, 32, 259]);
+        assert_eq!(tok.encode_word("I' 1.").unwrap(), [73, 39, 32, 49, 46]);
+    }
+
+    #[test]
+    fn word_limits_replay_windows_inside_long_runs() {
+        let mut model = base_model(
+            vec![merged(256, b"aa", TokenKind::MergedPhase2, true)],
+            vec![VocabEvent::Merge {
+                left: 97,
+                right: 97,
+                result: 256,
+            }],
+            0,
+        );
+        model.pretok.max_chunk_chars = 1;
+        model.pretok.max_segment_chunks = 1;
+        let tok = Tokenizer::from_model(model).unwrap();
+        let text = "a".repeat(65536);
+        assert_eq!(tok.encode_word(&text).unwrap(), vec![97; text.len()]);
+    }
+
+    #[test]
     fn encode_with_offsets_and_pieces() {
         let model = base_model(vec![atomic(256, "あ")], vec![], 0);
         let tok = Tokenizer::from_model(model).unwrap();
@@ -1616,6 +1920,16 @@ mod tests {
                 let tok = Tokenizer::from_model(base_model(vec![], vec![], 0)).unwrap();
                 let ids = tok.encode(&s).unwrap();
                 prop_assert_eq!(tok.decode(&ids).unwrap(), s);
+            }
+
+            #[test]
+            fn word_offsets_cover_arbitrary_utf8(s in any_string()) {
+                let tok = Tokenizer::from_model(base_model(vec![], vec![], 0)).unwrap();
+                let spans = tok.encode_with_offsets_mode(&s, EncodeMode::Word).unwrap();
+                prop_assert_eq!(spans.len(), s.len());
+                for (i, (id, start, end)) in spans.into_iter().enumerate() {
+                    prop_assert_eq!((id, start, end), (u32::from(s.as_bytes()[i]), i, i + 1));
+                }
             }
 
             /// `dp` is lossless on the same arbitrary Unicode inputs.

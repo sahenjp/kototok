@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Download license-clean REAL text corpus for kototok eval.
+"""Build a real-text evaluation corpus from the listed sources.
 
 Sources (fixed URL lists, deterministic order):
   - JA:  Japanese Wikipedia raw wikitext (CC BY-SA), markup-stripped.
@@ -17,13 +17,16 @@ from __future__ import annotations
 import hashlib
 import html
 import json
+import os
 import random
 import re
 import shutil
 import sys
+import tempfile
 import time
 import urllib.parse
 import urllib.request
+from collections.abc import Iterable, Iterator
 from pathlib import Path
 
 EVAL_DIR = Path(__file__).resolve().parent
@@ -223,6 +226,56 @@ MIXED_URLS = [
     f"{_GH}/BurntSushi/ripgrep/master/README.md",
     f"{_GH}/rust-lang/book/main/src/ch01-02-hello-world.md",
 ]
+
+
+EN_TRAIN_IDS = frozenset(GUTENBERG_IDS[:-2])
+EN_TEST_IDS = frozenset(GUTENBERG_IDS[-2:])
+CODE_TRAIN_URLS = frozenset(CODE_URLS[:-8])
+CODE_TEST_URLS = frozenset(CODE_URLS[-8:])
+MIXED_TRAIN_URLS = frozenset(MIXED_URLS[:-2])
+MIXED_TEST_URLS = frozenset(MIXED_URLS[-2:])
+
+
+def validate_split_configuration() -> None:
+    """Validate that reserved eval sources can never be reused for training."""
+    for label, values in [
+        ("JA test titles", JA_TEST_TITLES),
+        ("JA mixed train titles", JA_MIXED_TRAIN_TITLES),
+        ("JA mixed test titles", JA_MIXED_TEST_TITLES),
+        ("JA train titles", JA_TRAIN_TITLES),
+        ("Gutenberg IDs", GUTENBERG_IDS),
+        ("code URLs", CODE_URLS),
+        ("mixed URLs", MIXED_URLS),
+    ]:
+        seen: set[object] = set()
+        duplicates: set[object] = set()
+        for value in values:
+            if value in seen:
+                duplicates.add(value)
+            seen.add(value)
+        if duplicates:
+            raise ValueError(f"duplicate entries in {label}: {sorted(duplicates)!r}")
+
+    ja_groups = [
+        ("JA test", JA_TEST_TITLES),
+        ("JA mixed train", JA_MIXED_TRAIN_TITLES),
+        ("JA mixed test", JA_MIXED_TEST_TITLES),
+        ("JA train", JA_TRAIN_TITLES),
+    ]
+    for i, (left_label, left) in enumerate(ja_groups):
+        for right_label, right in ja_groups[i + 1 :]:
+            overlap = sorted(set(left) & set(right))
+            if overlap:
+                raise ValueError(f"{left_label} overlaps {right_label}: {overlap!r}")
+
+    for left_label, left, right_label, right in [
+        ("EN train", EN_TRAIN_IDS, "EN test", EN_TEST_IDS),
+        ("code train", CODE_TRAIN_URLS, "code test", CODE_TEST_URLS),
+        ("mixed train", MIXED_TRAIN_URLS, "mixed test", MIXED_TEST_URLS),
+    ]:
+        overlap = sorted(set(left) & set(right))
+        if overlap:
+            raise ValueError(f"{left_label} overlaps {right_label}: {overlap!r}")
 
 
 # ---------------------------------------------------------------------------
@@ -426,6 +479,232 @@ def lang_of(url: str) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Leakage-safe corpus filtering
+# ---------------------------------------------------------------------------
+DEFAULT_MAX_RESERVED_BYTES = 64 * 1024 * 1024
+
+
+def _line_key(line: bytes) -> bytes:
+    """Return the exact line content with LF/CRLF terminators normalized."""
+    if line.endswith(b"\n"):
+        line = line[:-1]
+        if line.endswith(b"\r"):
+            line = line[:-1]
+    return line
+
+
+def _jsonl_text_line_keys(raw_line: bytes) -> Iterator[bytes]:
+    """Yield line keys from a JSONL row's top-level string ``text`` field."""
+    row = json.loads(raw_line.decode("utf-8"))
+    if not isinstance(row, dict) or not isinstance(row.get("text"), str):
+        raise ValueError("expected a gold JSONL object with a string text field")
+    for part in re.split(r"\r\n|\r|\n", row["text"]):
+        if part:
+            yield part.encode("utf-8")
+
+
+def iter_reserved_line_keys(path: str | Path) -> Iterator[bytes]:
+    """Stream exact nonempty line keys reserved by a test/gold file.
+
+    Plain-text files contribute their nonempty lines. JSONL files contribute
+    both their raw nonempty JSON lines and line-split copies of each row's
+    top-level string ``text`` field, because the latter is the natural-text
+    payload that must never reappear in tokenizer training data.
+    """
+    path = Path(path)
+    with path.open("rb") as f:
+        for raw_line in f:
+            key = _line_key(raw_line)
+            if not key:
+                continue
+            yield key
+            if path.suffix.lower() == ".jsonl":
+                yield from _jsonl_text_line_keys(raw_line)
+
+
+def _path_list(paths: Iterable[str | Path] | str | Path) -> list[Path]:
+    if isinstance(paths, (str, Path)):
+        return [Path(paths)]
+    return [Path(p) for p in paths]
+
+
+def load_reserved_line_keys(
+    reserved_paths: Iterable[str | Path] | str | Path,
+    *,
+    max_reserved_bytes: int = DEFAULT_MAX_RESERVED_BYTES,
+) -> set[bytes]:
+    """Load reserved line keys with an explicit memory budget."""
+    if max_reserved_bytes <= 0:
+        raise ValueError("max_reserved_bytes must be positive")
+    reserved: set[bytes] = set()
+    used_bytes = 0
+    for reserved_path in _path_list(reserved_paths):
+        path = Path(reserved_path)
+        if not path.is_file():
+            raise FileNotFoundError(f"reserved file not found: {path}")
+        for key in iter_reserved_line_keys(path):
+            if key in reserved:
+                continue
+            cost = sys.getsizeof(key)
+            if used_bytes + cost > max_reserved_bytes:
+                raise ValueError(
+                    f"reserved line set exceeds memory budget ({max_reserved_bytes} bytes) "
+                    f"while reading {path}"
+                )
+            reserved.add(key)
+            used_bytes += cost
+    return reserved
+
+
+def _same_file_path(left: Path, right: Path) -> bool:
+    if left.expanduser().resolve() == right.expanduser().resolve():
+        return True
+    try:
+        return left.exists() and right.exists() and os.path.samefile(left, right)
+    except OSError:
+        return False
+
+
+def filter_corpus_lines(
+    input_path: str | Path,
+    output_path: str | Path,
+    reserved_paths: Iterable[str | Path] | str | Path,
+    *,
+    max_reserved_bytes: int = DEFAULT_MAX_RESERVED_BYTES,
+    overwrite: bool = False,
+) -> dict[str, int]:
+    """Filter an existing corpus to a new path without eval/gold line leakage.
+
+    Exact nonempty lines present in ``reserved_paths`` are removed from
+    ``input_path``. Retained bytes are streamed through unchanged, including
+    their original line endings; LF and CRLF are normalized only for equality
+    matching. Empty lines are never removed.
+
+    Memory use is bounded by the capped reserved-line set plus one input line,
+    rather than by the size of the input corpus. The output is written through
+    a temporary file and atomically renamed. In-place filtering is rejected,
+    and the output may not overwrite any reserved test/gold file.
+    """
+    src = Path(input_path)
+    dst = Path(output_path)
+    reserved_list = _path_list(reserved_paths)
+    if not src.is_file():
+        raise FileNotFoundError(f"input corpus not found: {src}")
+    if not reserved_list:
+        raise ValueError("at least one reserved test/gold path is required")
+    for reserved in reserved_list:
+        if not reserved.is_file():
+            raise FileNotFoundError(f"reserved file not found: {reserved}")
+
+    if _same_file_path(src, dst):
+        raise ValueError("output_path must be different from input_path; in-place filtering is forbidden")
+    for reserved in reserved_list:
+        if _same_file_path(reserved, dst):
+            raise ValueError(f"output_path must not overwrite reserved file: {reserved}")
+    if dst.exists() and not overwrite:
+        raise FileExistsError(f"output already exists (pass overwrite=True to replace it): {dst}")
+
+    reserved_keys = load_reserved_line_keys(reserved_list, max_reserved_bytes=max_reserved_bytes)
+    reserved_bytes_estimate = sum(sys.getsizeof(k) for k in reserved_keys)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+
+    input_lines = input_bytes = 0
+    kept_lines = kept_bytes = 0
+    filtered_lines = filtered_bytes = 0
+    tmp_path: Path | None = None
+    try:
+        with src.open("rb") as inf, tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=dst.parent,
+            prefix=dst.name + ".",
+            suffix=".tmp",
+            delete=False,
+        ) as outf:
+            tmp_path = Path(outf.name)
+            for line in inf:
+                input_lines += 1
+                input_bytes += len(line)
+                key = _line_key(line)
+                if key and key in reserved_keys:
+                    filtered_lines += 1
+                    filtered_bytes += len(line)
+                    continue
+                outf.write(line)
+                kept_lines += 1
+                kept_bytes += len(line)
+        if tmp_path is None:  # pragma: no cover - defensive; NamedTemporaryFile always creates it
+            raise RuntimeError("temporary output was not created")
+        tmp_path.replace(dst)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink()
+            except FileNotFoundError:
+                pass
+
+    return {
+        "input_lines": input_lines,
+        "input_bytes": input_bytes,
+        "kept_lines": kept_lines,
+        "kept_bytes": kept_bytes,
+        "filtered_lines": filtered_lines,
+        "filtered_bytes": filtered_bytes,
+        "reserved_lines": len(reserved_keys),
+        "reserved_bytes_estimate": reserved_bytes_estimate,
+        "max_reserved_bytes": max_reserved_bytes,
+    }
+
+
+def write_train_corpus(
+    train_blocks: Iterable[str],
+    output_path: str | Path,
+    reserved_paths: Iterable[str | Path] | str | Path,
+    *,
+    max_reserved_bytes: int = DEFAULT_MAX_RESERVED_BYTES,
+) -> dict[str, int]:
+    """Write train blocks while excluding all exact reserved eval/gold lines.
+
+    Blocks are streamed to a temporary unfiltered file and then filtered into
+    ``output_path``. Regenerating the training corpus intentionally replaces a
+    previous training output, but reserved files and the filtering input are
+    never modified.
+    """
+    dst = Path(output_path)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=dst.parent,
+            prefix=dst.name + ".unfiltered.",
+            suffix=".tmp",
+            delete=False,
+        ) as outf:
+            tmp_path = Path(outf.name)
+            first = True
+            for block in train_blocks:
+                if not first:
+                    outf.write(b"\n\n")
+                first = False
+                outf.write(block.rstrip("\n").encode("utf-8"))
+            outf.write(b"\n")
+        return filter_corpus_lines(
+            tmp_path,
+            dst,
+            reserved_paths,
+            max_reserved_bytes=max_reserved_bytes,
+            overwrite=True,
+        )
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink()
+            except FileNotFoundError:
+                pass
+
+
+# ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 def u8len(s: str) -> int:
@@ -438,6 +717,10 @@ def fail(msg: str) -> None:
 
 
 def main() -> None:
+    try:
+        validate_split_configuration()
+    except ValueError as e:
+        fail(str(e))
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     failures: list[str] = []
 
@@ -500,10 +783,12 @@ def main() -> None:
         if text is None:
             failures.append(f"gutenberg:{book_id}")
             continue
-        if len(en_test_texts) < 2 and book_id in GUTENBERG_IDS[-2:]:
+        if book_id in EN_TEST_IDS:
             en_test_texts.append(text)
-        else:
+        elif book_id in EN_TRAIN_IDS:
             en_train_texts.append(text)
+        else:
+            fail(f"unassigned Gutenberg split for book {book_id}")
     en_train_bytes = sum(u8len(t) for t in en_train_texts)
     if not en_test_texts:
         fail("no EN test books fetched (Gutenberg unreachable?)")
@@ -522,8 +807,8 @@ def main() -> None:
         code_docs.append((url, text))
     if len(code_docs) <= 9:
         fail(f"only {len(code_docs)} code files fetched (GitHub unreachable?)")
-    code_test = code_docs[-8:]
-    code_train = code_docs[:-8]
+    code_test = [(u, t) for u, t in code_docs if u in CODE_TEST_URLS]
+    code_train = [(u, t) for u, t in code_docs if u in CODE_TRAIN_URLS]
     code_train_bytes = sum(u8len(t) for _, t in code_train)
     if code_train_bytes < CODE_TRAIN_MIN:
         fail(f"code train {code_train_bytes}B < {CODE_TRAIN_MIN}B")
@@ -540,8 +825,8 @@ def main() -> None:
         mixed_docs.append((url, text))
     if len(mixed_docs) < 3:
         fail(f"only {len(mixed_docs)} mixed docs fetched")
-    mixed_test = mixed_docs[-2:]
-    mixed_train = [(u, t) for u, t in mixed_docs[:-2]]
+    mixed_test = [(u, t) for u, t in mixed_docs if u in MIXED_TEST_URLS]
+    mixed_train = [(u, t) for u, t in mixed_docs if u in MIXED_TRAIN_URLS]
 
     # JA-embedded docs: JA wiki paragraphs + fenced code chunks
     train_chunks = [(lang_of(u), code_chunk_of(t)) for u, t in code_train]
@@ -562,6 +847,12 @@ def main() -> None:
     test_en = "\n\n".join(en_test_texts) + "\n"
     test_code = "\n\n".join(t for _, t in code_test) + "\n"
     test_mixed = "\n\n".join(t for _, t in mixed_test) + "\n"
+    test_split_names = [
+        "test_ja_prose.txt",
+        "test_en_prose.txt",
+        "test_code.txt",
+        "test_mixed_ja_code.txt",
+    ]
     for name, content in [
         ("test_ja_prose.txt", test_ja),
         ("test_en_prose.txt", test_en),
@@ -572,7 +863,15 @@ def main() -> None:
             fail(f"{name} too small ({u8len(content)}B)")
         (DATA_DIR / name).write_text(content, encoding="utf-8")
 
-    # ---------------- Interleave train corpus ----------------
+    verbatim_names = ("adversarial_1mb.txt", "ja_boundary_gold.jsonl")
+    verbatim_sources: list[Path] = []
+    for name in verbatim_names:
+        src = SYNTH_DATA_DIR / name
+        if not src.exists():
+            fail(f"missing {src} (run corpus_builder first)")
+        verbatim_sources.append(src)
+
+    # ---------------- Interleave and leakage-filter train corpus ----------------
     rng = random.Random(SEED)
     train_blocks: list[str] = []
     for t in ja_train_texts:
@@ -584,14 +883,17 @@ def main() -> None:
     for _, t in mixed_train:
         train_blocks.append(t.rstrip("\n"))
     rng.shuffle(train_blocks)
-    train_text = "\n\n".join(train_blocks) + "\n"
-    (DATA_DIR / "train_corpus.txt").write_text(train_text, encoding="utf-8")
+    reserved_paths = [DATA_DIR / name for name in test_split_names] + verbatim_sources
+    reserved_paths.extend(sorted(DATA_DIR.glob("gold_*_holdout.jsonl")))
+    filter_stats = write_train_corpus(train_blocks, DATA_DIR / "train_corpus.txt", reserved_paths)
+    print(
+        f"[train] filtered {filter_stats['filtered_lines']} exact eval/gold lines "
+        f"({filter_stats['filtered_bytes']}B); kept {filter_stats['kept_bytes']}B",
+        file=sys.stderr,
+    )
 
     # ---------------- Verbatim copies ----------------
-    for name in ("adversarial_1mb.txt", "ja_boundary_gold.jsonl"):
-        src = SYNTH_DATA_DIR / name
-        if not src.exists():
-            fail(f"missing {src} (run corpus_builder first)")
+    for name, src in zip(verbatim_names, verbatim_sources):
         shutil.copyfile(src, DATA_DIR / name)
 
     # ---------------- Manifest ----------------
@@ -619,6 +921,7 @@ def main() -> None:
             "test_code": u8len(test_code),
             "test_mixed": u8len(test_mixed),
         },
+        "train_filter": filter_stats,
         "fetch_failures": failures,
     }
     for fname in [

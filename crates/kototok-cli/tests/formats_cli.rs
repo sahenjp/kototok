@@ -596,3 +596,69 @@ fn refine_graft_tie_order_is_deterministic() {
         serde_json::json!([{"start": 0, "end": 2, "tag": "grafts"}])
     );
 }
+
+#[test]
+fn word_mode_loads_strict_layers_and_bench_reports_the_same_count() {
+    let dir = TestDir::new("word");
+    let model = dir.path().join("model.json");
+    write_refine_model(
+        &model,
+        &[(256, b"ab"), (257, b",ab")],
+        vec![merge_event(97, 98, 256), merge_event(44, 256, 257)],
+        vec![serde_json::json!({"start": 0, "end": 2, "tag": "extra"})],
+        vec![],
+    );
+    let mut fixture = read_model_json(&model);
+    fixture["metadata"]["strict_opt_in"] = true.into();
+    fixture["metadata"]["phase2_start_rank"] = 0.into();
+    fs::write(&model, fixture.to_string()).unwrap();
+    let encode = |args: &[&str]| {
+        let mut command = vec![
+            "encode".into(),
+            "--model".into(),
+            path_string(&model),
+            "--text".into(),
+            ",ab ab".into(),
+            "--json".into(),
+        ];
+        command.extend(args.iter().map(|s| s.to_string()));
+        serde_json::from_str::<serde_json::Value>(&stdout(run_kototok(command))).unwrap()
+    };
+    let default = encode(&[]);
+    assert_eq!(default["ids"], serde_json::json!([44, 97, 98, 32, 97, 98]));
+    assert_eq!(encode(&["--mode", "dp"]), default);
+    assert_eq!(
+        encode(&["--mode", "strict"])["ids"],
+        serde_json::json!([257, 32, 256])
+    );
+    assert_eq!(encode(&["--mode", "word", "--tags", "none"]), default);
+    let word = encode(&["--mode", "word"]);
+    assert_eq!(word["ids"], serde_json::json!([44, 256, 32, 256]));
+    assert_eq!(word["byte_lens"], serde_json::json!([1, 2, 1, 2]));
+    let decoded = run_kototok(vec![
+        "decode".into(),
+        "--model".into(),
+        path_string(&model),
+        "--ids".into(),
+        "44,256,32,256".into(),
+    ]);
+    assert_eq!(stdout(decoded), ",ab ab\n");
+
+    let input = dir.path().join("input.txt");
+    fs::write(&input, ",ab ab").unwrap();
+    let bench = run_kototok(vec![
+        "bench".into(),
+        "--model".into(),
+        path_string(&model),
+        "--input".into(),
+        path_string(&input),
+        "--mode".into(),
+        "word".into(),
+        "--iters".into(),
+        "1".into(),
+        "--json".into(),
+    ]);
+    let report: serde_json::Value = serde_json::from_str(&stdout(bench)).unwrap();
+    assert_eq!(report["mode"], "word");
+    assert_eq!(report["tokens"], word["token_count"]);
+}

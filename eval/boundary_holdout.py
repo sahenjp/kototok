@@ -17,12 +17,14 @@ boundaries derived from ``byte_spans``. The Japanese annotations are optional.
 
 Usage (from eval/)::
 
-    python boundary_holdout.py \
+    python boundary_holdout.py --external \
         --gold sudachi=artifacts_real/data/gold_sudachi_holdout.jsonl \
         --gold unidic=artifacts_real/data/gold_unidic_holdout.jsonl
 
 Requires ``pylib/kototok.so`` on the default path (override with
-``--pylib``), plus the eval venv deps (sentencepiece, tokenizers, tiktoken).
+``--pylib``), with optional --external dependencies (sentencepiece, tokenizers, tiktoken).
+HF and SentencePiece score boundaries between disjoint original-text spans.
+They cannot resolve splits within a scalar. Native byte lengths retain those splits.
 """
 
 from __future__ import annotations
@@ -31,7 +33,7 @@ import argparse
 import json
 import sys
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 
 EVAL_DIR = Path(__file__).resolve().parent
 REPO_ROOT = EVAL_DIR.parent
@@ -78,13 +80,50 @@ def kt_lens(path: Path, tags: list[str] | None, pylib: Path) -> ByteLensFn:
     return f
 
 
+def _source_lens(
+    text: str, offsets: Iterable[tuple[int, int]], *, byte_offsets: bool = False
+) -> list[int]:
+    """Return UTF-8 lengths of contiguous source regions in token order.
+
+    Ignore empty markers and merge overlapping spans (including repeated
+    fallback tokens). Reject missing source text instead of guessing which
+    neighboring token owns it. Byte offsets must also fall on scalar edges.
+    """
+    edges = [0]
+    for char in text:
+        edges.append(edges[-1] + len(char.encode("utf-8")))
+    valid = set(edges) if byte_offsets else range(len(edges))
+    ends = [0]
+    previous_start = 0
+    for start, end in offsets:
+        if start not in valid or end not in valid or start > end:
+            raise ValueError(f"invalid source span ({start}, {end})")
+        if start == end:
+            continue
+        if not byte_offsets:
+            start, end = edges[start], edges[end]
+        if start < previous_start:
+            raise ValueError("source spans out of order")
+        previous_start = start
+        if start > ends[-1]:
+            raise ValueError(f"uncovered source bytes [{ends[-1]}, {start})")
+        if start == ends[-1]:
+            ends.append(end)
+        else:
+            ends[-1] = max(ends[-1], end)
+    if ends[-1] != edges[-1]:
+        raise ValueError(f"uncovered source bytes [{ends[-1]}, {edges[-1]})")
+    return [b - a for a, b in zip(ends, ends[1:])]
+
+
 def hf_lens(path: Path) -> ByteLensFn:
     from tokenizers import Tokenizer  # noqa: PLC0415
 
     tok = Tokenizer.from_file(str(path))
 
     def f(text: str) -> list[int]:
-        return [end - start for start, end in tok.encode(text).offsets]
+        encoding = tok.encode(text, add_special_tokens=False)
+        return _source_lens(text, encoding.offsets)
 
     return f
 
@@ -95,10 +134,16 @@ def sp_lens(path: Path) -> ByteLensFn:
     proc = spm.SentencePieceProcessor(model_file=str(path))
 
     def f(text: str) -> list[int]:
-        return [
-            len(piece.replace("▁", " ").encode("utf-8"))
-            for piece in proc.encode(text, out_type=str)
-        ]
+        # New protobuf bindings use UTF-8 bytes. Legacy immutable proto
+        # exposes Python character indices into the original string.
+        raw_bytes = hasattr(proc, "EncodeAsProto")
+        if raw_bytes:
+            proto = proc.encode(text, return_type="proto")
+        else:
+            proto = proc.encode(text, out_type="immutable_proto")
+        return _source_lens(
+            text, ((p.begin, p.end) for p in proto.pieces), byte_offsets=raw_bytes
+        )
 
     return f
 
@@ -167,10 +212,12 @@ def boundary_metrics(
     }
 
 
-def build_lineup(pylib: Path) -> list[tuple[str, ByteLensFn]]:
+def build_lineup(pylib: Path, *, external: bool = False) -> list[tuple[str, ByteLensFn]]:
     lineup: list[tuple[str, ByteLensFn]] = []
     for label, fname, tags in KOTOTOK_MODELS:
         lineup.append((label, kt_lens(MODELS_DIR / fname, tags, pylib)))
+    if not external:
+        return lineup
     for name in EXTERNAL_SP:
         lineup.append((name, sp_lens(EXTERNAL_DIR / EXTERNAL_FILES[name])))
     for name in EXTERNAL_HF:
@@ -197,6 +244,10 @@ def main() -> None:
         default=REPO_ROOT / "pylib",
         help="Directory containing kototok.so (default: repo pylib/).",
     )
+    parser.add_argument(
+        "--external", action="store_true",
+        help="Include SentencePiece, Hugging Face and tiktoken comparisons.",
+    )
     args = parser.parse_args()
 
     gold_sets: list[tuple[str, list[dict[str, Any]]]] = []
@@ -205,7 +256,7 @@ def main() -> None:
         rows = [json.loads(line) for line in open(path, encoding="utf-8") if line.strip()]
         gold_sets.append((name, rows))
 
-    lineup = build_lineup(args.pylib)
+    lineup = build_lineup(args.pylib, external=args.external)
 
     for gold_name, rows in gold_sets:
         print(f"=== {gold_name} gold ({len(rows)} lines) ===")

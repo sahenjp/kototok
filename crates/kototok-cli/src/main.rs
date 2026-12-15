@@ -49,14 +49,15 @@ impl PolicyArgs {
 /// `--mode` value that selects the exact minimum-token DP encoder instead of a
 /// vocabulary segmentation policy.
 const MODE_DP: &str = "dp";
+const MODE_WORD: &str = "word";
 
 /// `--mode`/`--tags` for commands that actually encode text: the segmentation
-/// policies plus the `dp` encoder mode, which only makes sense while encoding.
+/// policies plus the `dp` and `word` encoders.
 #[derive(clap::Args, Clone, Default, Debug)]
 struct EncodePolicyArgs {
-    /// Segmentation policy (`strict`, `compress`) or encoder (`dp`, exact
-    /// minimum-token DP; never more tokens than the default BPE replay).
-    #[arg(long, value_parser = ["strict", "compress", MODE_DP])]
+    /// Segmentation policy (`strict`, `compress`) or encoder (`dp` for minimum
+    /// token count, `word` for strict layers with word boundaries).
+    #[arg(long, value_parser = ["strict", "compress", MODE_DP, MODE_WORD])]
     mode: Option<String>,
     /// Comma-separated graft tags to enable.
     #[arg(long)]
@@ -64,19 +65,23 @@ struct EncodePolicyArgs {
 }
 
 impl EncodePolicyArgs {
-    /// The model-level segmentation policy; `dp` leaves segmentation default.
+    /// Word replay uses all layers unless explicit tags select a subset.
     fn policy(&self) -> PolicyArgs {
         PolicyArgs {
-            mode: self.mode.clone().filter(|m| m != MODE_DP),
+            mode: match self.mode.as_deref() {
+                Some(MODE_DP) => None,
+                Some(MODE_WORD) => Some("strict".into()),
+                _ => self.mode.clone(),
+            },
             tags: self.tags.clone(),
         }
     }
 
     fn encode_mode(&self) -> EncodeMode {
-        if self.mode.as_deref() == Some(MODE_DP) {
-            EncodeMode::MinTokenDp
-        } else {
-            EncodeMode::Bpe
+        match self.mode.as_deref() {
+            Some(MODE_DP) => EncodeMode::MinTokenDp,
+            Some(MODE_WORD) => EncodeMode::Word,
+            _ => EncodeMode::Bpe,
         }
     }
 }
@@ -531,7 +536,13 @@ fn run() -> Result<(), DynError> {
             Ok(())
         }
         Command::Decode { model, ids, policy } => {
-            let tok = load_tokenizer_policy(&model, &policy)?;
+            // Word mode can emit opt-in graft IDs. With no explicit filter,
+            // decode the full vocabulary shared by all encoder modes.
+            let tok = if policy.mode.is_none() && policy.tags.is_none() {
+                Tokenizer::from_model_with_all_layers(Model::load_auto(&model)?)?
+            } else {
+                load_tokenizer_policy(&model, &policy)?
+            };
             let ids: Vec<u32> = ids
                 .split(',')
                 .filter(|s| !s.trim().is_empty())
@@ -1111,6 +1122,14 @@ fn refine_model(
             continue;
         }
         if chain.iter().any(|c| pruned_targets.contains(c)) {
+            continue;
+        }
+        // Every graft prefix can surface independently. Reject the whole chain
+        // before adding any merges if it contains part of a fallback scalar.
+        if chain
+            .iter()
+            .any(|&id| std::str::from_utf8(&model.internal_tokens[id as usize].bytes).is_err())
+        {
             continue;
         }
         let mut cur = chain[0];

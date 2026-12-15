@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
-"""Build a 68-domain multilingual + math + code training corpus and strictly disjoint held-out benchmark.
+"""Build a 68-domain multilingual + math + code training corpus and evaluation slices.
+
+The assembled corpus excludes nonblank lines matching any evaluation domain
+under NFC normalization with whitespace collapsed. Cached slices are raw inputs
+and may overlap. This does not exclude substrings or near duplicates.
 
 Sources (all public, ungated HuggingFace datasets):
 - English-Edu: HuggingFaceFW/fineweb-edu (sample/10BT shard 0 train, shard 1 eval)
-- 57 languages (jpn_Jpan .. swh_Latn): HuggingFaceFW/fineweb-2 (train/000_00000 vs test/000_00000)
+- 57 languages (jpn_Jpan .. swh_Latn): HuggingFaceFW/fineweb-2 (train and test, or a train prefix for evaluation)
 - Mathematics: HuggingFaceTB/finemath (finemath-4plus shard 0 train, shard 1 eval)
-- 9 Code languages: bigcode/the-stack-smol-xl (disjoint prefix eval vs subsequent docs train)
+- 9 Code languages: bigcode/the-stack-smol-xl (prefix eval vs subsequent docs train)
 
 Uses HTTP Range reads on Parquet files so only the required row groups are transferred.
 """
@@ -14,16 +18,17 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import hashlib
 import io
 import json
 import os
 import sys
+import tempfile
 import time
+import unicodedata
 from pathlib import Path
 from typing import Any
 
-import pyarrow.parquet as pq
-import requests
 
 LANGS_57 = [
     "jpn_Jpan", "cmn_Hani", "kor_Hang", "rus_Cyrl", "deu_Latn", "spa_Latn",
@@ -64,7 +69,7 @@ TRAIN_BYTES_LANG = {
 }
 DEFAULT_TRAIN_BYTES_LANG = 2_200_000
 
-# Tier-1 balanced global mixture (strictly disjoint FineWeb-2 train shards; eval/ untouched).
+# Tier-1 balanced global mixture.
 BALANCED_TRAIN_BYTES_LANG = {
     "cmn_Hani": 155_000_000,  # ~120MB Simplified + ~35MB Traditional
     "jpn_Jpan": 142_000_000,  # + 8MB jawiki -> 150MB total JA
@@ -127,11 +132,24 @@ ENGLISH_TRAIN_BYTES = 24_000_000
 MATH_EVAL_BYTES = 850_000
 MATH_TRAIN_BYTES = 18_000_000
 
+# Reproducibility pins verified through the Hugging Face API and byte-range
+# probes on 2026-12-15. They pin future downloads only; they are not
+# retroactive provenance for existing caches or previously trained models.
+FINEWEB2_REVISION = "af9c13333eb981300149d5ca60a8e9d659b276b9"
+FINEWEB_EDU_REVISION = "87f09149ef4734204d70ed1d046ddc9ca3f2b8f9"
+FINEMATH_REVISION = "e92b25a616738fe95dc186b64dfb19f9c8525594"
+THE_STACK_SMOL_XL_REVISION = "e782ebf35c7e4cafccb08ca680b0a76706533067"
+
+CMN_BALANCED_MIN_BYTES = 130_000_000
+CMN_TRADITIONAL_CAP_BYTES = 36_000_000
+
 
 class HttpRangeFile(io.RawIOBase):
     """Minimal seekable read-only file over HTTP Range requests for Parquet reading."""
 
     def __init__(self, url: str, timeout: int = 45) -> None:
+        import requests
+
         self.url = url
         self.timeout = timeout
         self.sess = requests.Session()
@@ -193,6 +211,8 @@ def read_parquet_texts(
     max_doc_bytes: int = 120_000,
 ) -> tuple[list[str], int]:
     """Stream text documents from a remote Parquet file up to `target_bytes`."""
+    import pyarrow.parquet as pq
+
     raw = HttpRangeFile(url)
     pf = pq.ParquetFile(io.BufferedReader(raw, buffer_size=256 * 1024))
     docs: list[str] = []
@@ -244,20 +264,41 @@ def fetch_fineweb2_lang(
     if ev_path.is_file() and ev_path.stat().st_size >= ev_target * 0.5 and tr_path.is_file() and tr_path.stat().st_size >= tr_target * 0.85:
         return f"cached {lang} (ev={ev_path.stat().st_size//1024}KB tr={tr_path.stat().st_size//1024}KB)"
 
-    base = f"https://huggingface.co/datasets/HuggingFaceFW/fineweb-2/resolve/main/data/{lang}"
+    base = f"https://huggingface.co/datasets/HuggingFaceFW/fineweb-2/resolve/{FINEWEB2_REVISION}/data/{lang}"
     train_url = f"{base}/train/000_00000.parquet"
     test_url = f"{base}/test/000_00000.parquet"
 
+    split_path = ev_path.with_suffix(".split.json")
     skip_train = 0
     if ev_path.is_file() and ev_path.stat().st_size >= ev_target * 0.5:
         ev_sz = ev_path.stat().st_size
+        # Older caches lack provenance. Assembly still filters their actual lines.
+        if split_path.is_file():
+            try:
+                split = json.loads(split_path.read_text(encoding="utf-8"))
+                if (
+                    split["eval_sha256"] == hashlib.sha256(ev_path.read_bytes()).hexdigest()
+                    and isinstance(split["skip_train"], int)
+                    and split["skip_train"] >= 0
+                ):
+                    skip_train = split["skip_train"]
+            except (OSError, json.JSONDecodeError, KeyError, TypeError):
+                pass
     else:
+        import requests
+
         try:
             ev_docs, _ = read_parquet_texts(test_url, ev_target)
-        except Exception:
-            # Rare fallback if test shard unavailable: take disjoint prefix of train
+        except requests.HTTPError as exc:
+            if getattr(exc.response, "status_code", None) != 404:
+                raise
+            # Only a missing test shard may use the disjoint train prefix.
             ev_docs, skip_train = read_parquet_texts(train_url, ev_target)
         ev_sz = write_docs(ev_path, ev_docs)
+        write_docs(split_path, [json.dumps({
+            "eval_sha256": hashlib.sha256(ev_path.read_bytes()).hexdigest(),
+            "skip_train": skip_train,
+        })])
 
     tr_docs, _ = read_parquet_texts(train_url, tr_target, skip_docs=skip_train)
     # If shard 0 was smaller than tr_target, pull subsequent shards
@@ -274,10 +315,10 @@ def fetch_fineweb2_lang(
             break
     # For large cmn_Hani balanced targets, keep Simplified Chinese dominant (~78%)
     # while retaining strong Traditional Chinese coverage (~35MB) so both scripts excel.
-    if lang == "cmn_Hani" and tr_target >= 130_000_000:
+    if lang == "cmn_Hani" and tr_target >= CMN_BALANCED_MIN_BYTES:
         simp_chars = set("这国发经为们时进说还")
         trad_chars = set("這國發經為們時進說還")
-        trad_cap = 36_000_000
+        trad_cap = CMN_TRADITIONAL_CAP_BYTES
         kept: list[str] = []
         trad_bytes = 0
         kept_bytes = 0
@@ -293,11 +334,12 @@ def fetch_fineweb2_lang(
             else:
                 kept.append(d)
                 kept_bytes += b
-        # Pull extra Simplified-dominant docs from shard 1 if trimming Traditional left room
-        if kept_bytes < tr_target * 0.92:
+        # Continue at the first unread shard if trimming Traditional left room;
+        # restarting an already consumed shard would duplicate documents.
+        if kept_bytes < tr_target * 0.92 and shard_idx <= 6:
             try:
                 more, _ = read_parquet_texts(
-                    f"{base}/train/000_00001.parquet", int((tr_target - kept_bytes) * 1.6)
+                    f"{base}/train/000_{shard_idx:05d}.parquet", int((tr_target - kept_bytes) * 1.6)
                 )
                 for d in more:
                     if kept_bytes >= tr_target:
@@ -319,7 +361,7 @@ def fetch_english_edu(eval_dir: Path, train_dir: Path) -> str:
     tr_path = train_dir / "English-Edu.txt"
     if ev_path.is_file() and tr_path.is_file() and tr_path.stat().st_size >= ENGLISH_TRAIN_BYTES * 0.8:
         return f"cached English-Edu (ev={ev_path.stat().st_size//1024}KB tr={tr_path.stat().st_size//1024}KB)"
-    base = "https://huggingface.co/datasets/HuggingFaceFW/fineweb-edu/resolve/main/sample/10BT"
+    base = f"https://huggingface.co/datasets/HuggingFaceFW/fineweb-edu/resolve/{FINEWEB_EDU_REVISION}/sample/10BT"
     ev_docs, _ = read_parquet_texts(f"{base}/001_00000.parquet", ENGLISH_EVAL_BYTES)
     tr_docs, _ = read_parquet_texts(f"{base}/000_00000.parquet", ENGLISH_TRAIN_BYTES)
     return f"ok English-Edu (ev={write_docs(ev_path, ev_docs)//1024}KB tr={write_docs(tr_path, tr_docs)//1024}KB)"
@@ -330,7 +372,7 @@ def fetch_math(eval_dir: Path, train_dir: Path) -> str:
     tr_path = train_dir / "Mathematics.txt"
     if ev_path.is_file() and tr_path.is_file() and tr_path.stat().st_size >= MATH_TRAIN_BYTES * 0.8:
         return f"cached Mathematics (ev={ev_path.stat().st_size//1024}KB tr={tr_path.stat().st_size//1024}KB)"
-    base = "https://huggingface.co/datasets/HuggingFaceTB/finemath/resolve/main/finemath-4plus"
+    base = f"https://huggingface.co/datasets/HuggingFaceTB/finemath/resolve/{FINEMATH_REVISION}/finemath-4plus"
     ev_docs, _ = read_parquet_texts(f"{base}/train-00001-of-00064.parquet", MATH_EVAL_BYTES)
     tr_docs, _ = read_parquet_texts(f"{base}/train-00000-of-00064.parquet", MATH_TRAIN_BYTES)
     return f"ok Mathematics (ev={write_docs(ev_path, ev_docs)//1024}KB tr={write_docs(tr_path, tr_docs)//1024}KB)"
@@ -342,11 +384,13 @@ def fetch_code_lang(domain: str, folder: str, ev_target: int, tr_target: int, ev
     if ev_path.is_file() and tr_path.is_file() and tr_path.stat().st_size >= tr_target * 0.8:
         return f"cached {domain} (ev={ev_path.stat().st_size//1024}KB tr={tr_path.stat().st_size//1024}KB)"
 
-    url = f"https://huggingface.co/datasets/bigcode/the-stack-smol-xl/resolve/main/data/{folder}/data.json"
+    url = f"https://huggingface.co/datasets/bigcode/the-stack-smol-xl/resolve/{THE_STACK_SMOL_XL_REVISION}/data/{folder}/data.json"
     ev_docs: list[str] = []
     tr_docs: list[str] = []
     ev_bytes = 0
     tr_bytes = 0
+    import requests
+
     with requests.get(url, stream=True, timeout=60) as r:
         r.raise_for_status()
         for raw_line in r.iter_lines(decode_unicode=True):
@@ -374,38 +418,76 @@ def fetch_code_lang(domain: str, folder: str, ev_target: int, tr_target: int, ev
     return f"ok {domain} (ev={write_docs(ev_path, ev_docs)//1024}KB tr={write_docs(tr_path, tr_docs)//1024}KB)"
 
 
+def domain_names() -> list[str]:
+    return ["English-Edu", "Mathematics", *(item[0] for item in CODE_9), *LANGS_57]
+
+
+def exclusion_key(line: str) -> str:
+    """Canonical key used for every held-out row comparison."""
+    return unicodedata.normalize("NFC", " ".join(line.split()))
+
+
+def copy_filtered_rows(source: Path, out: Any, held_out: set[str], cap: int | None) -> int:
+    """Write whole UTF-8 lines only. The cap applies to the source prefix."""
+    kept = 0
+    with source.open(encoding="utf-8", newline="") as stream:
+        for line in stream:
+            data = line.encode("utf-8")
+            if cap is not None:
+                if len(data) > cap:
+                    break
+                cap -= len(data)
+            key = exclusion_key(line)
+            if key and key in held_out:
+                continue
+            out.write(data)
+            if not data.endswith(b"\n"):
+                out.write(b"\n")
+            if key:
+                kept += 1
+    return kept
+
+
 def assemble_train_corpus(
     train_dir: Path,
     out_file: Path,
     jawiki_extra: Path | None,
     jawiki_bytes: int = 14_000_000,
     max_bytes_map: dict[str, int] | None = None,
+    *,
+    eval_dir: Path | None = None,
 ) -> int:
-    """Concatenate all 68 domain train slices (+ optional jawiki slice) into one training file."""
-    tmp = out_file.with_suffix(".txt.tmp")
-    total = 0
-    with open(tmp, "wb") as out:
-        for p in sorted(train_dir.glob("*.txt")):
-            data = p.read_bytes()
-            if max_bytes_map and p.stem in max_bytes_map and len(data) > max_bytes_map[p.stem]:
-                cap = max_bytes_map[p.stem]
-                nl = data.rfind(b"\n", 0, cap)
-                data = data[: nl + 1] if nl > 0 else data[:cap]
-            out.write(data)
-            if data and not data.endswith(b"\n"):
-                out.write(b"\n")
-            total += len(data)
-        if jawiki_extra and jawiki_extra.is_file() and jawiki_bytes > 0:
-            # Add local jawiki for encyclopedic JA richness alongside FineWeb-2 web JA
-            with open(jawiki_extra, "rb") as jf:
-                chunk = jf.read(jawiki_bytes)
-                # Trim to last newline to keep UTF-8 valid
-                nl = chunk.rfind(b"\n")
-                if nl > 0:
-                    chunk = chunk[: nl + 1]
-                out.write(chunk)
-                total += len(chunk)
-    tmp.replace(out_file)
+    """Filter raw slices at assembly, including cache hits and balanced hardlinks."""
+    if eval_dir is None:
+        eval_dir = train_dir.parent / "eval"
+    with tempfile.TemporaryDirectory(dir=out_file.parent) as staging:
+        tmp = Path(staging) / "corpus"
+        held_out = set()
+        for domain in domain_names():
+            rows = set()
+            with (eval_dir / f"{domain}.txt").open(encoding="utf-8") as stream:
+                for line in stream:
+                    key = exclusion_key(line)
+                    if key:
+                        rows.add(key)
+            if not rows:
+                raise ValueError(f"{domain}: empty evaluation slice")
+            held_out.update(rows)
+        with tmp.open("wb") as out:
+            for domain in sorted(domain_names()):
+                name = f"{domain}.txt"
+                cap = max_bytes_map.get(domain) if max_bytes_map else None
+                if not copy_filtered_rows(train_dir / name, out, held_out, cap):
+                    raise ValueError(f"{domain}: no training rows after filtering and byte cap")
+            if jawiki_extra is not None:
+                if not jawiki_extra.is_file():
+                    raise FileNotFoundError(
+                        f"requested jawiki corpus not found: {jawiki_extra} (use --no-jawiki to disable it)"
+                    )
+                if jawiki_bytes > 0 and not copy_filtered_rows(jawiki_extra, out, held_out, jawiki_bytes):
+                    raise ValueError("jawiki: no training rows after filtering and byte cap")
+            total = out.tell()
+        tmp.replace(out_file)
     return total
 
 
@@ -413,9 +495,20 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--out-dir", type=Path, default=Path("eval/global_68"))
     ap.add_argument("--workers", type=int, default=8)
-    ap.add_argument("--jawiki", type=Path, default=Path("eval/artifacts_real/data/train_corpus_jw.txt"))
+    jawiki_group = ap.add_mutually_exclusive_group()
+    jawiki_group.add_argument(
+        "--jawiki",
+        type=Path,
+        default=Path("eval/artifacts_real/data/train_corpus_jw.txt"),
+        help="Additional jawiki training corpus; the file must exist when requested",
+    )
+    jawiki_group.add_argument(
+        "--no-jawiki", action="store_true", help="Explicitly disable the additional jawiki corpus"
+    )
     ap.add_argument("--balanced", action="store_true", help="Build Tier-1 balanced 68-domain corpus")
     args = ap.parse_args()
+    if not args.no_jawiki and not args.jawiki.is_file():
+        ap.error(f"--jawiki file not found: {args.jawiki} (use --no-jawiki to disable it)")
 
     eval_dir = args.out_dir / "eval"
     train_dir = args.out_dir / ("train_slices_balanced" if args.balanced else "train_slices")
@@ -426,7 +519,10 @@ def main() -> None:
     if args.balanced:
         base_train = args.out_dir / "train_slices"
         if base_train.is_dir():
-            for src in base_train.glob("*.txt"):
+            for domain in domain_names():
+                src = base_train / f"{domain}.txt"
+                if not src.is_file():
+                    continue
                 dst = train_dir / src.name
                 if not dst.exists():
                     lang_key = src.stem
@@ -468,13 +564,14 @@ def main() -> None:
     total_train = assemble_train_corpus(
         train_dir,
         train_out,
-        args.jawiki,
+        None if args.no_jawiki else args.jawiki,
+        eval_dir=eval_dir,
         jawiki_bytes=jawiki_bytes,
         max_bytes_map=train_map if args.balanced else None,
     )
-    total_eval = sum(p.stat().st_size for p in eval_dir.glob("*.txt"))
+    total_eval = sum((eval_dir / f"{name}.txt").stat().st_size for name in domain_names())
     print(
-        f"DONE in {time.time()-t0:.1f}s: 68 domains built | "
+        f"DONE in {time.time()-t0:.1f}s: {len(tasks)} domains built | "
         f"eval={total_eval/1e6:.2f}MB | train={total_train/1e6:.2f}MB -> {train_out}",
         flush=True,
     )

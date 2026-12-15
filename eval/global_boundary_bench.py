@@ -14,10 +14,17 @@ import hashlib
 import json
 from pathlib import Path
 
-import kototok
-
 from boundary_holdout import boundary_metrics
 from global_boundary_gold import normalize
+
+
+def sha256(path: Path) -> str:
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def input_provenance(path: Path) -> dict[str, str]:
+    return {"name": path.name, "sha256": sha256(path)}
 
 
 def boundary_result(tokenizer, rows):
@@ -38,8 +45,8 @@ def invalid_utf8_pieces(raw, spans):
 def check_domains(base, default, strict, directory: Path):
     result = {}
     for path in sorted(directory.glob("*.txt")):
-        text = path.read_text(encoding="utf-8")
-        raw = text.encode("utf-8")
+        raw = path.read_bytes()
+        text = raw.decode("utf-8")
         base_spans = base.encode_with_offsets(text)
         base_ids = [token for token, _, _ in base_spans]
         if default.encode(text) != base_ids:
@@ -51,6 +58,7 @@ def check_domains(base, default, strict, directory: Path):
             raise ValueError(f"{path.stem}: strict round-trip failed")
         result[path.stem] = {
             "bytes": len(raw),
+            "sha256": hashlib.sha256(raw).hexdigest(),
             "base_tokens": len(base_ids),
             "strict_tokens": len(spans),
             "base_invalid_utf8_pieces": invalid_utf8_pieces(raw, base_spans),
@@ -69,11 +77,13 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
 
+    import kototok
+
     groups = defaultdict(list)
     gold_sources = {}
     for spec in args.gold:
         name, path = spec.split("=", 1)
-        gold_sources[name] = hashlib.sha256(Path(path).read_bytes()).hexdigest()
+        gold_sources[name] = sha256(Path(path))
         with Path(path).open(encoding="utf-8") as stream:
             for row in map(json.loads, stream):
                 groups[row.get("treebank", name)].append(row)
@@ -105,18 +115,21 @@ def main():
         }
 
     domains = check_domains(base, default, strict, args.eval_dir) if args.eval_dir else {}
+    excluded_inputs = [input_provenance(path) for path in args.exclude_corpus]
     result = {
         "base": {
             "name": args.base.name,
-            "sha256": hashlib.sha256(args.base.read_bytes()).hexdigest(),
+            "sha256": sha256(args.base),
             "vocab_size": base.vocab_size,
         },
         "strict": {
             "name": args.model.name,
-            "sha256": hashlib.sha256(args.model.read_bytes()).hexdigest(),
+            "sha256": sha256(args.model),
             "vocab_size": strict.vocab_size,
         },
         "gold_sha256": gold_sources,
+        "excluded_inputs": excluded_inputs,
+        "exclude_sha256": [item["sha256"] for item in excluded_inputs],
         "boundary": boundary,
         "domains": domains,
     }

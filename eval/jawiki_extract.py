@@ -10,9 +10,11 @@ Usage: python3 jawiki_extract.py /tmp/jawiki_p1.bz2 /tmp/jawiki_p1.txt
 import bz2
 import re
 import sys
+import xml.etree.ElementTree as ET
 
 RE_TAG = re.compile(r"<[^>]+>")
 RE_COMMENT = re.compile(r"<!--.*?-->", re.S)
+RE_REF = re.compile(r"<ref\b[^>]*?(?:/>|>.*?</ref\s*>)", re.I | re.S)
 RE_TEMPLATE = re.compile(r"\{\{[^{}]*\}\}")
 RE_TABLE = re.compile(r"\{\|.*?\|\}", re.S)
 RE_HEADING = re.compile(r"^=+(.+?)=+\s*$", re.M)
@@ -27,6 +29,7 @@ RE_JA = re.compile(r"[぀-ヿ一-鿿]")
 
 def clean(text: str) -> str:
     text = RE_COMMENT.sub(" ", text)
+    text = RE_REF.sub(" ", text)
     text = RE_TABLE.sub(" ", text)
     for _ in range(4):
         text = RE_TEMPLATE.sub(" ", text)
@@ -50,57 +53,30 @@ def clean(text: str) -> str:
     return "\n".join(lines)
 
 
-def main() -> None:
-    src, dst = sys.argv[1], sys.argv[2]
-    out = open(dst, "w", encoding="utf-8")
-    buf: list[str] = []
-    in_page = in_text = False
-    keep = False
-    title = ""
+def extract(src, dst) -> None:
     n_docs = n_bytes = 0
-    with bz2.open(src, "rt", encoding="utf-8", errors="replace") as f:
-        for line in f:
-            s = line.strip()
-            if s == "<page>":
-                in_page = True
-                buf = []
-                keep = False
-                title = ""
-            elif s == "</page>":
-                if keep and buf:
-                    body = clean("".join(buf))
-                    if len(body) >= 400:
-                        out.write(body + "\n\n")
-                        n_docs += 1
-                        n_bytes += len(body.encode())
-                in_page = in_text = False
-            elif in_page and s.startswith("<title>"):
-                title = s[7:-8] if s.endswith("</title>") else s[7:]
-            elif in_page and s.startswith("<ns>"):
-                keep = s == "<ns>0</ns>"
-            elif in_page and s.startswith("<text"):
-                in_text = True
-                rest = s.split(">", 1)[1] if ">" in s else ""
-                if rest.endswith("</text>"):
-                    buf.append(rest[:-7])
-                    in_text = False
-                elif rest:
-                    buf.append(rest)
-            elif in_text:
-                if s.endswith("</text>"):
-                    buf.append(line[: line.rindex("</text>")])
-                    in_text = False
-                else:
-                    buf.append(line)
-            if n_docs % 5000 == 0 and n_docs and not getattr(main, "_p", False):
-                pass
-            if n_docs and n_docs % 10000 == 0 and main._m != n_docs:
-                main._m = n_docs
+    with bz2.open(src, "rb") as source, open(dst, "w", encoding="utf-8") as out:
+        # XML parsing decodes entities once and preserves wikitext line breaks.
+        events = ET.iterparse(source, events=("start", "end"))
+        _, root = next(events)
+        for event, page in events:
+            if event != "end" or page.tag.rsplit("}", 1)[-1] != "page":
+                continue
+            if page is not root:
+                root.remove(page)
+            if page.findtext("{*}ns") != "0":
+                continue
+            body = clean("\n".join(node.text or "" for node in page.iterfind(".//{*}text")))
+            if len(body) < 400:
+                continue
+            out.write(body + "\n\n")
+            n_docs += 1
+            n_bytes += len(body.encode())
+            if n_docs % 10000 == 0:
                 print(f"[extract] {n_docs} docs {n_bytes / 1e6:.0f}MB",
                       file=sys.stderr, flush=True)
-    out.close()
     print(f"[done] {dst} {n_docs} docs {n_bytes / 1e6:.1f}MB", file=sys.stderr)
 
 
-main._m = 0
-main()
+if __name__ == "__main__":
+    extract(sys.argv[1], sys.argv[2])

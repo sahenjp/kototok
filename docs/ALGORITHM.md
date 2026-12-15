@@ -178,7 +178,7 @@ Phase 1 では `Kanji -> Hiragana` ペアのスコアを `f(l,r) * NPMI(l,r)^e`�
 - `tag_ranges: Vec<TagRange{start, end, tag}>`: 出自タグ（`ja`/`casual`/`kozh`/`okuri`/`okuedge` 等）を持つ連続イベント区間。graft バッチ全体を区間として記録する。
 - `tagged_prunes: Vec<(target_internal_id, tag)>`: prune は mid-list で連続区間に置けないため、`target` 内部 ID からタグへの疎な対応表で記録する。
 
-ロード時の `filtered_by_tags(enabled)` は、無効化タグ区間内の `Merge` イベントと、無効化タグが付く `target` の `Prune` イベントを除去する。タグなし prune は常に残り、無効化マージの生成トークンは単に到達不能となる（graceful degradation）。ポリシーは決定論的で、CLI の `--mode strict`（既定・全レイヤー）、`--mode compress`（全タグ無効）、`--tags a,b`（任意選択）、および Python の `Tokenizer.load(path, tags=[...])` で切り替える。
+ロード時の `filtered_by_tags(enabled)` は、無効化タグ区間内の `Merge` イベントと、無効化タグが付く `target` の `Prune` イベントを除去する。タグなし prune は常に残り、無効化マージの生成トークンは単に到達不能となる（graceful degradation）。ポリシーは決定論的で、CLI の `--mode strict`（全レイヤー）、`--mode compress`（全タグ無効）、`--tags a,b`（任意選択）、および Python の `Tokenizer.load(path, tags=[...])` で切り替える。
 
 ---
 

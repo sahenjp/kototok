@@ -17,12 +17,67 @@ jobs:
         with:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
+      - name: Verify model files and inventory
+        working-directory: models
+        run: |
+          sha256sum -c SHA256SUMS.txt
+          diff <(find . -type f ! -name SHA256SUMS.txt -printf '%P\n' | sort) \
+            <(cut -c67- SHA256SUMS.txt | sort)
       - name: fmt
         run: cargo fmt --all --check
       - name: clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: test
-        run: cargo test --workspace
+        run: |
+          cargo test --locked --workspace
+          cargo test --locked -p kototok-train --examples
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Test Python DP encoding with specialist models
+        run: |
+          export PYO3_PYTHON="$(command -v python3.13)"
+          cargo build -p kototok-py
+          module_dir="$(mktemp -d)"
+          trap 'rm -rf "$module_dir"' EXIT
+          suffix="$("$PYO3_PYTHON" -c 'import sysconfig; print(sysconfig.get_config_var("EXT_SUFFIX"))')"
+          cp target/debug/libkototok.so "$module_dir/kototok$suffix"
+          PYTHONPATH="$module_dir" "$PYO3_PYTHON" - <<'PY'
+          from kototok import Tokenizer
+
+          sample = "مرحبا Hallo Bonjour नमस्ते 안녕하세요 Olá Привет สวัสดี 🌍"
+          for lang in ("ar", "de", "fr", "hi", "ko", "pt", "ru", "th"):
+              tokenizer = Tokenizer.load(f"models/kototok_{lang}_dp262k.ktok2")
+              for text in (sample, ""):
+                  ids = tokenizer.encode_dp(text)
+                  assert tokenizer.decode(ids) == text, (lang, text)
+                  default = tokenizer.encode(text)
+                  assert len(ids) <= len(default), (lang, text, len(ids), len(default))
+              print(f"{lang} passed")
+          from pathlib import Path
+          from tempfile import TemporaryDirectory
+          path = "models/clean/kototok_global_264k_strict.ktok2"
+          default = Tokenizer.load(path)
+          strict = Tokenizer.load(path, mode="strict")
+          with TemporaryDirectory() as directory:
+              saved = str(Path(directory) / "saved.ktok2")
+              default.save(saved)
+              restored = Tokenizer.load(saved)
+          assert restored.word_vocab_size == default.word_vocab_size > default.vocab_size
+          for text in (sample, "", "日本語を学ぶ。\r\ne\u0301 👩🏽‍💻"):
+              ids = strict.encode_word(text)
+              assert default.encode_word(text) == restored.encode_word(text) == ids
+              assert restored.decode(ids) == text
+              assert all(i < restored.word_vocab_size for i in ids)
+              spans = strict.encode_word_with_offsets(text)
+              assert ids == [i for i, _, _ in spans]
+              assert strict.decode(ids) == text
+              pos = 0
+              for _, start, end in spans:
+                  assert start == pos and start < end
+                  pos = end
+              assert pos == len(text.encode())
+          PY
 
   eval:
     runs-on: ubuntu-latest
@@ -32,6 +87,7 @@ jobs:
       - name: Baselines-only smoke eval (vocab 1024)
         run: |
           cd eval
-          uv sync
+          uv sync --locked
+          uv run --locked python -m unittest discover -s . -p 'test_*.py'
           uv run python run_eval.py --vocab-size 1024 --baselines-only --output-dir /tmp/eval-smoke
         timeout-minutes: 10

@@ -1,0 +1,619 @@
+{
+  "base": {
+    "name": "clean_global.ktok",
+    "sha256": "90eaa908430cedaadf1c57cd1bad991c2477bb7751fb2c48acfb50ed33f5b83c",
+    "vocab_size": 264498
+  },
+  "strict": {
+    "name": "global_words.ktok2",
+    "sha256": "3b48c1dc44dc48693f29a1cffec6fa519b60b7c5beeb34c81e3f1e05d799c9e3",
+    "vocab_size": 308860
+  },
+  "gold_sha256": {
+    "Japanese-Sudachi": "c0d4e059c84009d48dc9275966986cbf741787c33f2ffcc14e125aacc05e692d",
+    "Japanese-UniDic": "804f1925d2d6e9f009513c54dd1605aed40811c2e11b8477dafb2165eb077e81"
+  },
+  "excluded_inputs": [
+    {
+      "name": "clean_global.txt",
+      "sha256": "7b243f1d3d5a4bcc41ecde6260d3d21655aa762d4359e24b0c692c45bc4e48ff"
+    },
+    {
+      "name": "ja.jsonl",
+      "sha256": "1c81f438baddc9d6ed30ccdcd77644e468398f657da632040207a5e01dce6a66"
+    },
+    {
+      "name": "words.jsonl",
+      "sha256": "eb1c5ec90f94b8c444919097177f2abb50780ec7c065b5be9074584095206e1b"
+    }
+  ],
+  "exclude_sha256": [
+    "7b243f1d3d5a4bcc41ecde6260d3d21655aa762d4359e24b0c692c45bc4e48ff",
+    "1c81f438baddc9d6ed30ccdcd77644e468398f657da632040207a5e01dce6a66",
+    "eb1c5ec90f94b8c444919097177f2abb50780ec7c065b5be9074584095206e1b"
+  ],
+  "boundary": {
+    "Japanese-Sudachi": {
+      "rows": 500,
+      "excluded": 0,
+      "base": {
+        "precision": 0.8318,
+        "recall": 0.6746,
+        "f1": 0.745,
+        "okurigana_integrity_pct": 72.3,
+        "noun_particle_overmerge_pct": 43.8
+      },
+      "strict": {
+        "precision": 0.8618,
+        "recall": 0.8322,
+        "f1": 0.8468,
+        "okurigana_integrity_pct": 85.7,
+        "noun_particle_overmerge_pct": 1.0
+      }
+    },
+    "Japanese-UniDic": {
+      "rows": 500,
+      "excluded": 0,
+      "base": {
+        "precision": 0.8606,
+        "recall": 0.6772,
+        "f1": 0.758,
+        "okurigana_integrity_pct": 72.3,
+        "noun_particle_overmerge_pct": 43.0
+      },
+      "strict": {
+        "precision": 0.8779,
+        "recall": 0.8225,
+        "f1": 0.8493,
+        "okurigana_integrity_pct": 85.7,
+        "noun_particle_overmerge_pct": 1.0
+      }
+    }
+  },
+  "domains": {
+    "Code-C++": {
+      "bytes": 144238,
+      "sha256": "9739e262c39d884128720c351c303e36f4039f797db41eeb44369a6f11de07e5",
+      "base_tokens": 34920,
+      "strict_tokens": 37206,
+      "base_invalid_utf8_pieces": 0,
+      "strict_invalid_utf8_pieces": 0
+    },
+    "Code-C": {
+      "bytes": 184715,
+      "sha256": "ca285f08d43b5449917615f748a770ff57bd6538ae71d57b7fe2bd69dd4f02d2",
+      "base_tokens": 54664,
+      "strict_tokens": 58928,
+      "base_invalid_utf8_pieces": 0,
+      "strict_invalid_utf8_pieces": 0
+    },
+    "Code-Go": {
+      "bytes": 195856,
+      "sha256": "c3019c72e5c3f2c70ed3f0831441069d3ee2bbe2a2612fa6dab145609a4ef20e",
+      "base_tokens": 45429,
+      "strict_tokens": 48464,
+      "base_invalid_utf8_pieces": 0,
+      "strict_invalid_utf8_pieces": 0
+    },
+    "Code-HTML": {
+      "bytes": 178234,
+      "sha256": "f55a00c6c3da906b007ee7c3a2a4e8e4cdb206f46336ab524fb6d9c5e42bac7b",
+      "base_tokens": 42633,
+      "strict_tokens": 45919,
+      "base_invalid_utf8_pieces": 0,
+      "strict_invalid_utf8_pieces": 0
+    },
+    "Code-Java": {
+      "bytes": 265106,
+      "sha256": "a62289dc4271674e6708984ac9899f1e2c79ef8216257c18b5623c15f40199c4",
+      "base_tokens": 52165,
+      "strict_tokens": 55847,
+      "base_invalid_utf8_pieces": 0,
+      "strict_invalid_utf8_pieces": 0
+    },
+    "Code-JavaScript": {
+      "bytes": 209283,
+      "sha256": "be72aae8ac4ee8950d8392564f0fef74a09fe4b7a31354294245b7c6c778cdfb",
+      "base_tokens": 46494,
+      "strict_tokens": 48534,
+      "base_invalid_utf8_pieces": 0,
+      "strict_invalid_utf8_pieces": 0
+    },
+    "Code-Python": {
+      "bytes": 323962,
+      "sha256": "7ff19158d3c72273bd483413ca202934b2368dc48b372ca7d3500bd76afade5d",
+      "base_tokens": 72003,
+      "strict_tokens": 77597,
+      "base_invalid_utf8_pieces": 0,
+      "strict_invalid_utf8_pieces": 0
+    },
+    "Code-Rust": {
+      "bytes": 154116,
+      "sha256": "1a89b3353475cee8bea64142976ea0ecf54bff552175636c2a61a8d654ac8349",
+      "base_tokens": 32489,
+      "strict_tokens": 34590,
+      "base_invalid_utf8_pieces": 0,
+      "strict_invalid_utf8_pieces": 0
+    },
+    "Code-SQL": {
+      "bytes": 183936,
+      "sha256": "2148e72efb7bcf3c8eda5b401a6a8507e518787b73fd37f326e94bc677beda9d",
+      "base_tokens": 48529,
+      "strict_tokens": 52470,
+      "base_invalid_utf8_pieces": 0,
+      "strict_invalid_utf8_pieces": 0
+    },
+    "English-Edu": {
+      "bytes": 1108092,
+      "sha256": "4571da5a69fb8c96f325a7361b8b7a880d73673c376bb3de5250217595323bcf",
+      "base_tokens": 210441,
+      "strict_tokens": 273692,
+      "base_invalid_utf8_pieces": 16,
+      "strict_invalid_utf8_pieces": 16
+    },
+    "Mathematics": {
+      "bytes": 853436,
+      "sha256": "17166693883bc10893e3026e06a7a9dda399eca0dc1fd71d7ce0ef7b1795c3eb",
+      "base_tokens": 194011,
+      "strict_tokens": 244480,
+      "base_invalid_utf8_pieces": 181,
+      "strict_invalid_utf8_pieces": 181
+    },
+    "als_Latn": {
+      "bytes": 90278,
+      "sha256": "04801b779fed72ac726d7283a3962fa52e38e62ad20a4f0a45d6bdd1718357c3",
+      "base_tokens": 22334,
+      "strict_tokens": 24788,
+      "base_invalid_utf8_pieces": 0,
+      "strict_invalid_utf8_pieces": 0
+    },
+    "arb_Arab": {
+      "bytes": 99473,
+      "sha256": "5cd333b7e95e6c4eb6acab6ffc2e4d76cd9bdb7c3e4a44bbb41b06bf2b4eabb2",
+      "base_tokens": 18589,
+      "strict_tokens": 18810,
+      "base_invalid_utf8_pieces": 0,
+      "strict_invalid_utf8_pieces": 0
+    },
+    "azj_Latn": {
+      "bytes": 99086,
+      "sha256": "a8aa179d547bd6961d7986b129efac8d5e178cf14103a845f603ff67b35c863f",
+      "base_tokens": 22144,
+      "strict_tokens": 24381,
+      "base_invalid_utf8_pieces": 0,
+      "strict_invalid_utf8_pieces": 0
+    },
+    "ben_Beng": {
+      "bytes": 102747,
+      "sha256": "bbb2dd97ed29b98ff8cc1c7c1161bdd686f7bac3e4aa1e06ee81d53d35c17867",
+      "base_tokens": 9351,
+      "strict_tokens": 9631,
+      "base_invalid_utf8_pieces": 0,
+      "strict_invalid_utf8_pieces": 0
+    },
+    "bos_Latn": {
+      "bytes": 91547,
+      "sha256": "6514e3b7e4e42cb8df736222a6177cb8a6091d0bd6e6a99160c0098d746d42b3",
+      "base_tokens": 23870,
+      "strict_tokens": 25896,
+      "base_invalid_utf8_pieces": 0,
+      "strict_invalid_utf8_pieces": 0
+    },
+    "bul_Cyrl": {
+      "bytes": 96374,
+      "sha256": "549cccfad52cb0e10b230e37b340a254b4795d2d1714aedb4ab0007453fbaa81",
+      "base_tokens": 16311,
+      "strict_tokens": 17159,
+      "base_invalid_utf8_pieces": 0,
+      "strict_invalid_utf8_pieces": 0
+    },
+    "cat_Latn": {
+      "bytes": 94703,
+      "sha256": "cf392354c3a02f65c91beb69f90a51985f3e3f20abd4d64723cda12e7ddcbc34",
+      "base_tokens": 23756,
+      "strict_tokens": 28447,
+      "base_invalid_utf8_pieces": 0,
+      "strict_invalid_utf8_pieces": 0
+    },
+    "ces_Latn": {
+      "bytes": 104487,
+      "sha256": "e681f42cf04933a547c30e084ddb4dfdd7169f9cee290c9ded21e3fcc4999b4d",
+      "base_tokens": 27930,
+      "strict_tokens": 30108,
+      "base_invalid_utf8_pieces": 0,
+      "strict_invalid_utf8_pieces": 0
+    },
+    "cmn_Hani": {
+      "bytes": 701915,
+      "sha256": "f134afda00e792ecbd3e120dc84ef0a1bef56c3c12180d69b25e47a7453d3a75",
+      "base_tokens": 158359,
+      "strict_tokens": 164343,
+      "base_invalid_utf8_pieces": 141,
+      "strict_invalid_utf8_pieces": 141
+    },
+    "dan_Latn": {
+      "bytes": 91017,
+      "sha256": "bab3148b67c9c2648a99aed183995f51aa2996399f46025dfd1e1694b0d46350",
+      "base_tokens": 23167,
+      "strict_tokens": 26338,
+      "base_invalid_utf8_pieces": 0,
+      "strict_invalid_utf8_pieces": 0
+    },
+    "deu_Latn": {
+      "bytes": 90805,
+      "sha256": "49442b0a0d906ec79537b39d731e7d638a56b59a231044bec75562dcdcbd3c27",
+      "base_tokens": 20539,
+      "strict_tokens": 24368,
+      "base_invalid_utf8_pieces": 0,
+      "strict_invalid_utf8_pieces": 0
+    },
+    "ekk_Latn": {
+      "bytes": 90228,
+      "sha256": "4aa4a18996c0962931bc1f578a5e1ce5784d6a887e11e6e6c428112bccbc65e7",
+      "base_tokens": 24153,
+      "strict_tokens": 26313,
+      "base_invalid_utf8_pieces": 0,
+      "strict_invalid_utf8_pieces": 0
+    },
+    "ell_Grek": {
+      "bytes": 135390,
+      "sha256": "4eafbedab06ad3a81427a7f1b6fefae3062cab26f305a4b54ae58e45211136cf",
+      "base_tokens": 25140,
+      "strict_tokens": 25966,
+      "base_invalid_utf8_pieces": 96,
+      "strict_invalid_utf8_pieces": 96
+    },
+    "fas_Arab": {
+      "bytes": 101768,
+      "sha256": "a00ffbdaf3028bb8db088516a1be1cfe4cf442c5954546e55becfde11f6bd186",
+      "base_tokens": 19821,
+      "strict_tokens": 20561,
+      "base_invalid_utf8_pieces": 0,
+      "strict_invalid_utf8_pieces": 0
+    },
+    "fin_Latn": {
+      "bytes": 106737,
+      "sha256": "5245a1f805c6d49ed720b8143758a495851d71710f85d34787fc8d6b57c2deca",
+      "base_tokens": 27270,
+      "strict_tokens": 29354,
+      "base_invalid_utf8_pieces": 0,
+      "strict_invalid_utf8_pieces": 0
+    },
+    "fra_Latn": {
+      "bytes": 99676,
+      "sha256": "62baa4862c10af91c62601c583830f5b12fc98d15f99b3b10d1afecdf36f6886",
+      "base_tokens": 22173,
+      "strict_tokens": 26397,
+      "base_invalid_utf8_pieces": 0,
+      "strict_invalid_utf8_pieces": 0
+    },
+    "guj_Gujr": {
+      "bytes": 93115,
+      "sha256": "1f8c0db9525c4e19e1c53a9a213dec81752e71d140caeaf438b154442f155448",
+      "base_tokens": 13120,
+      "strict_tokens": 12935,
+      "base_invalid_utf8_pieces": 3,
+      "strict_invalid_utf8_pieces": 3
+    },
+    "heb_Hebr": {
+      "bytes": 176306,
+      "sha256": "d256527727424eee7581ea575b6754bc09aa70aa5450150d97c5ee0d977d380f",
+      "base_tokens": 37317,
+      "strict_tokens": 37392,
+      "base_invalid_utf8_pieces": 0,
+      "strict_invalid_utf8_pieces": 0
+    },
+    "hin_Deva": {
+      "bytes": 133403,
+      "sha256": "b75a8f8cd39004e45df6b44d9261814380355bb17273e6c3e2084ae3d6211dba",
+      "base_tokens": 13700,
+      "strict_tokens": 14611,
+      "base_invalid_utf8_pieces": 0,
+      "strict_invalid_utf8_pieces": 0
+    },
+    "hrv_Latn": {
+      "bytes": 90477,
+      "sha256": "00876249986f01be5cfaff1f8b6651c84a55d4342000759a88dcd4b8f2aa096e",
+      "base_tokens": 24173,
+      "strict_tokens": 26005,
+      "base_invalid_utf8_pieces": 14,
+      "strict_invalid_utf8_pieces": 14
+    },
+    "hun_Latn": {
+      "bytes": 93540,
+      "sha256": "16fc2a8f723492c01dc12b322f027930c96df1099dfd756dd445b8baa450c084",
+      "base_tokens": 24146,
+      "strict_tokens": 27714,
+      "base_invalid_utf8_pieces": 0,
+      "strict_invalid_utf8_pieces": 0
+    },
+    "ind_Latn": {
+      "bytes": 93916,
+      "sha256": "3383eff3b64d6adf4e842f53d98fc4a3893299d4332c204c30548b74d114963f",
+      "base_tokens": 19295,
+      "strict_tokens": 21810,
+      "base_invalid_utf8_pieces": 0,
+      "strict_invalid_utf8_pieces": 0
+    },
+    "ita_Latn": {
+      "bytes": 93674,
+      "sha256": "ac45191b88a842b9e5d046f20d5358f265354260d9c04d369c13178945e98daa",
+      "base_tokens": 22197,
+      "strict_tokens": 25702,
+      "base_invalid_utf8_pieces": 0,
+      "strict_invalid_utf8_pieces": 0
+    },
+    "jpn_Jpan": {
+      "bytes": 701970,
+      "sha256": "a6bee4458c4f3c4d462b6b4d725fd09b1489b5ebb47329d192b09c67ab04d011",
+      "base_tokens": 119905,
+      "strict_tokens": 144581,
+      "base_invalid_utf8_pieces": 45,
+      "strict_invalid_utf8_pieces": 45
+    },
+    "kan_Knda": {
+      "bytes": 99277,
+      "sha256": "df4c30ac1c187bf682674c6d45c6728ed90c0dcde50f1729217153660e257355",
+      "base_tokens": 14023,
+      "strict_tokens": 13112,
+      "base_invalid_utf8_pieces": 0,
+      "strict_invalid_utf8_pieces": 0
+    },
+    "kat_Geor": {
+      "bytes": 159743,
+      "sha256": "97ab0556abe21362431f8a13de4fb7ea0ee0f494fa65b40d28bd4ded10fa10a9",
+      "base_tokens": 20143,
+      "strict_tokens": 20469,
+      "base_invalid_utf8_pieces": 0,
+      "strict_invalid_utf8_pieces": 0
+    },
+    "kaz_Cyrl": {
+      "bytes": 93807,
+      "sha256": "a3498600d015965eb978e598c41cc01a268d77996cad9c2864fdc4154009d6c0",
+      "base_tokens": 15922,
+      "strict_tokens": 16221,
+      "base_invalid_utf8_pieces": 0,
+      "strict_invalid_utf8_pieces": 0
+    },
+    "khm_Khmr": {
+      "bytes": 96679,
+      "sha256": "2eb332875b2e1e8116f651bb003d3b432fc1679782abcdd52830256c571a9f9d",
+      "base_tokens": 14553,
+      "strict_tokens": 18296,
+      "base_invalid_utf8_pieces": 3,
+      "strict_invalid_utf8_pieces": 3
+    },
+    "kor_Hang": {
+      "bytes": 451339,
+      "sha256": "c44719f8d66b38485b5b7b3fd751ff8c911fbfeea4b0ccdb706b8a5f0211eaae",
+      "base_tokens": 87303,
+      "strict_tokens": 90514,
+      "base_invalid_utf8_pieces": 12,
+      "strict_invalid_utf8_pieces": 12
+    },
+    "lao_Laoo": {
+      "bytes": 97651,
+      "sha256": "1ba7e8f5e736285b624584fd577cc3a8003d00e81ab7f3b748118eeabd4075a4",
+      "base_tokens": 14386,
+      "strict_tokens": 16607,
+      "base_invalid_utf8_pieces": 0,
+      "strict_invalid_utf8_pieces": 0
+    },
+    "lit_Latn": {
+      "bytes": 91819,
+      "sha256": "d39a8d66787d956175e7660111a551f34ade5a150e8d402d87704068be5329fa",
+      "base_tokens": 23577,
+      "strict_tokens": 25632,
+      "base_invalid_utf8_pieces": 0,
+      "strict_invalid_utf8_pieces": 0
+    },
+    "lvs_Latn": {
+      "bytes": 91177,
+      "sha256": "f5cb9c40b32e2fc8bb30968d8c48d51fb0c35c9faf40ec4a2e99fb0607058130",
+      "base_tokens": 23887,
+      "strict_tokens": 26577,
+      "base_invalid_utf8_pieces": 0,
+      "strict_invalid_utf8_pieces": 0
+    },
+    "mal_Mlym": {
+      "bytes": 98052,
+      "sha256": "b26a0a2244a83e697e82051494d4a3549b3baea57a21acd8940c0e97c9125412",
+      "base_tokens": 11848,
+      "strict_tokens": 11670,
+      "base_invalid_utf8_pieces": 0,
+      "strict_invalid_utf8_pieces": 0
+    },
+    "mar_Deva": {
+      "bytes": 91588,
+      "sha256": "ce821ecc3ff54e3144ed7a21c198c9c1d9552bcecb00aa3ad826a78e393a00fb",
+      "base_tokens": 9949,
+      "strict_tokens": 9971,
+      "base_invalid_utf8_pieces": 0,
+      "strict_invalid_utf8_pieces": 0
+    },
+    "mkd_Cyrl": {
+      "bytes": 95026,
+      "sha256": "06b9bc489de8078a00b084ef9df8d96d6202fead63521ea7370b2e01d91daa51",
+      "base_tokens": 14924,
+      "strict_tokens": 15487,
+      "base_invalid_utf8_pieces": 0,
+      "strict_invalid_utf8_pieces": 0
+    },
+    "mya_Mymr": {
+      "bytes": 90211,
+      "sha256": "5fe0c1130140ab699473c25e35b913eda0a8782f64240c3e46f1b428d0deb775",
+      "base_tokens": 13868,
+      "strict_tokens": 17042,
+      "base_invalid_utf8_pieces": 0,
+      "strict_invalid_utf8_pieces": 0
+    },
+    "nld_Latn": {
+      "bytes": 90754,
+      "sha256": "05286ac6c5a49567205755810981c840c63e97c92f54c0ad8d1fc84d4d0f5c92",
+      "base_tokens": 20808,
+      "strict_tokens": 24732,
+      "base_invalid_utf8_pieces": 0,
+      "strict_invalid_utf8_pieces": 0
+    },
+    "nob_Latn": {
+      "bytes": 91895,
+      "sha256": "ac35e051fbd3a802a12121f026a480d1e4425b4b69b047ae61cfeba15490d4c7",
+      "base_tokens": 23733,
+      "strict_tokens": 26369,
+      "base_invalid_utf8_pieces": 0,
+      "strict_invalid_utf8_pieces": 0
+    },
+    "npi_Deva": {
+      "bytes": 91806,
+      "sha256": "7ba915c5fbf1d613bf1d2ab4efad80e1f10841c135e15a0789d18b64f7518a61",
+      "base_tokens": 10729,
+      "strict_tokens": 10226,
+      "base_invalid_utf8_pieces": 0,
+      "strict_invalid_utf8_pieces": 0
+    },
+    "pol_Latn": {
+      "bytes": 92528,
+      "sha256": "f26983c51caec3d7c4424ff32a18c8aa15a1705110d718a6cf0eb13eada489b7",
+      "base_tokens": 24585,
+      "strict_tokens": 26122,
+      "base_invalid_utf8_pieces": 0,
+      "strict_invalid_utf8_pieces": 0
+    },
+    "por_Latn": {
+      "bytes": 93841,
+      "sha256": "a6b1e9aa56188818e5cb9f0cfaee5d1e46d7a2011533ec49123fb6ad78df8aeb",
+      "base_tokens": 21726,
+      "strict_tokens": 26575,
+      "base_invalid_utf8_pieces": 0,
+      "strict_invalid_utf8_pieces": 0
+    },
+    "ron_Latn": {
+      "bytes": 130897,
+      "sha256": "8375b88b48d3857ddb7422af97431328ca04951a3a6929d01b68976e97990a6c",
+      "base_tokens": 33415,
+      "strict_tokens": 40478,
+      "base_invalid_utf8_pieces": 0,
+      "strict_invalid_utf8_pieces": 0
+    },
+    "rus_Cyrl": {
+      "bytes": 105528,
+      "sha256": "d0a5046c6dbfb475634312b320c4bf61a840c05f3174503b5cca9ad6f2089662",
+      "base_tokens": 16332,
+      "strict_tokens": 17079,
+      "base_invalid_utf8_pieces": 0,
+      "strict_invalid_utf8_pieces": 0
+    },
+    "slk_Latn": {
+      "bytes": 95108,
+      "sha256": "9faf3a7a5dd5d314c1c9b352ceec75b35a1e54f76c6bf98e5564ebb836db2ec0",
+      "base_tokens": 24696,
+      "strict_tokens": 27247,
+      "base_invalid_utf8_pieces": 0,
+      "strict_invalid_utf8_pieces": 0
+    },
+    "slv_Latn": {
+      "bytes": 91147,
+      "sha256": "22854186bfd1524b6286b427e1a19061843d61729943f1f83d9af05fa4d5fd06",
+      "base_tokens": 22619,
+      "strict_tokens": 24973,
+      "base_invalid_utf8_pieces": 0,
+      "strict_invalid_utf8_pieces": 0
+    },
+    "spa_Latn": {
+      "bytes": 90503,
+      "sha256": "62d916ca4d77079c6684d9b9e586958c9d132bc8a9e0ac0bde202a9d1c43bc4f",
+      "base_tokens": 19685,
+      "strict_tokens": 24639,
+      "base_invalid_utf8_pieces": 0,
+      "strict_invalid_utf8_pieces": 0
+    },
+    "srp_Cyrl": {
+      "bytes": 95997,
+      "sha256": "800c33a281885554bd7a029949e4ec5e198defe41c4f93f142fecce098dd9405",
+      "base_tokens": 16986,
+      "strict_tokens": 17450,
+      "base_invalid_utf8_pieces": 0,
+      "strict_invalid_utf8_pieces": 0
+    },
+    "swe_Latn": {
+      "bytes": 90933,
+      "sha256": "722362ab71757f870b61f9fc2b10a8e048b954e5598284f9c163e0c98ad5d8b9",
+      "base_tokens": 22624,
+      "strict_tokens": 25207,
+      "base_invalid_utf8_pieces": 0,
+      "strict_invalid_utf8_pieces": 0
+    },
+    "swh_Latn": {
+      "bytes": 91130,
+      "sha256": "b2764c9474237ac83535a689de372fb1796a996e84d3cb44c2180636df5eecc9",
+      "base_tokens": 21428,
+      "strict_tokens": 23351,
+      "base_invalid_utf8_pieces": 0,
+      "strict_invalid_utf8_pieces": 0
+    },
+    "tam_Taml": {
+      "bytes": 102787,
+      "sha256": "9bdac87d8c647cde1cf64f1c9e2e2a850b751dbdbaacc9b424ff4dbcca86eb1f",
+      "base_tokens": 9939,
+      "strict_tokens": 9968,
+      "base_invalid_utf8_pieces": 0,
+      "strict_invalid_utf8_pieces": 0
+    },
+    "tel_Telu": {
+      "bytes": 182057,
+      "sha256": "8f1e4a35806017ec6230ad1ea44e415062b35d626fc0821010f46609fc5b2472",
+      "base_tokens": 23120,
+      "strict_tokens": 22841,
+      "base_invalid_utf8_pieces": 0,
+      "strict_invalid_utf8_pieces": 0
+    },
+    "tha_Thai": {
+      "bytes": 101307,
+      "sha256": "b0d9e5ef934a2ccbfe90e9421447f2e281af5bc7deb6e8e21926c6e807cd885a",
+      "base_tokens": 11163,
+      "strict_tokens": 17367,
+      "base_invalid_utf8_pieces": 0,
+      "strict_invalid_utf8_pieces": 0
+    },
+    "tur_Latn": {
+      "bytes": 94904,
+      "sha256": "04181c765056836e3aa5395f0ea9854ffeec975b54a780be70069a553bf604a6",
+      "base_tokens": 22420,
+      "strict_tokens": 24441,
+      "base_invalid_utf8_pieces": 0,
+      "strict_invalid_utf8_pieces": 0
+    },
+    "ukr_Cyrl": {
+      "bytes": 95039,
+      "sha256": "7e82784f84c5f792d5517ba512e17f27d3638eebe5fd5e4848989bfea93bc44c",
+      "base_tokens": 15577,
+      "strict_tokens": 16016,
+      "base_invalid_utf8_pieces": 0,
+      "strict_invalid_utf8_pieces": 0
+    },
+    "urd_Arab": {
+      "bytes": 91093,
+      "sha256": "557c51ffa6d233df24d6ff322071052443da6e0cefd970919a97cd5ba8295f5c",
+      "base_tokens": 15299,
+      "strict_tokens": 15951,
+      "base_invalid_utf8_pieces": 0,
+      "strict_invalid_utf8_pieces": 0
+    },
+    "vie_Latn": {
+      "bytes": 113721,
+      "sha256": "631898866208fce2ac21f470971b0ca1812d64d26d4db053a8b98986547195de",
+      "base_tokens": 21837,
+      "strict_tokens": 24424,
+      "base_invalid_utf8_pieces": 3,
+      "strict_invalid_utf8_pieces": 3
+    },
+    "zsm_Latn": {
+      "bytes": 94045,
+      "sha256": "80e6b7568f36fbb794126d1a7f73d56e0ae6d294a1a7802adcd0dd628f6969c2",
+      "base_tokens": 20917,
+      "strict_tokens": 23367,
+      "base_invalid_utf8_pieces": 0,
+      "strict_invalid_utf8_pieces": 0
+    }
+  }
+}

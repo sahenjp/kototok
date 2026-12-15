@@ -6,15 +6,27 @@ kototok は、日本語・英語・コード・数式が混在する文章を扱
 
 ## 主な結果
 
+以下のモデル名は `models/` からの相対パスです。`clean/` は評価用の行を学習データから除いて再学習したモデルです。従来版とは ID の意味が異なるので、保存済みの ID は元のモデルで復号してください。[再学習の条件と評価結果](eval/clean/README.md)に、除外した行の判定方法と制約をまとめています。
+
 | 用途 | 推奨モデルと設定 | 実測結果 |
 | --- | --- | --- |
-| 多言語・数式・コードの混在 | `kototok_global_264k.ktok`、既定の BPE | 68 ドメインの評価データで 2,261,563 トークン（4.932 バイト/トークン）。全ドメインで比較対象の 12 モデルより少ないトークン数でした。 |
-| 多言語 + 単語境界キレイ版（厳密な単語境界） | `kototok_global_264k_strict.ktok`、`--mode strict` | Sudachi（日本語）と ICU（多言語）に基づく境界補正で、単語境界を保ちながら多言語を扱えます。未見の 412 文で境界 F1 が 0.7460 から 0.8435 に向上しました。 |
+| 多言語・数式・コードの混在 | `clean/kototok_global_264k.ktok`、既定の BPE | 評価行を除いて再学習し、68 ドメインで 2,276,559 トークン。全ファイルを復元できました。 |
+| 日本語の単語境界を整える | `clean/kototok_global_264k_strict.ktok2`、`--mode strict` | Sudachi 基準の日本語 500 文で境界 F1 が 0.7450 から 0.8468 に向上しました。名詞と助詞の過結合率は 43.8% から 1.0% に下がりました。 |
 | 日本語のトークン数を減らす | `kototok_ja_dp262k.ktok2`、`--mode dp` | JGLUE の日本語 7,782 行で 63,816 ID。CTOK 256k の 79,737 ID より 19.97% 少なくなりました。 |
-| 中国語（簡体字・繁体字）のトークン数を減らす | `kototok_zh_dp262k.ktok2`、`--mode dp` | `cmn_Hani` 評価データ（701,915 バイト）で 136,472 トークン（5.143 B/T）。`Qwen3.5`（162,710）比 -16.1%、`GPT-4o`（207,410）比 -34.2%。 |
-| スペイン語のトークン数を減らす | `kototok_es_dp262k.ktok2`、`--mode dp` | `spa_Latn` 評価データ（90,503 バイト）で 12,771 トークン（7.087 B/T）。`Gemma-2`（19,983）比 -36.1%、`GPT-4o`（20,177）比 -36.7%。 |
+| 中国語のトークン数を減らす | `clean/kototok_zh_dp262k.ktok2`、`--mode dp` | `cmn_Hani` で 137,258 トークン。同じ DP 方式の再学習版 Global は 157,557 トークンでした。 |
+| スペイン語のトークン数を減らす | `clean/kototok_es_dp262k.ktok2`、`--mode dp` | `spa_Latn` で 12,960 トークン。同じ DP 方式の再学習版 Global は 19,325 トークンでした。 |
 
 日本語の圧縮を優先すると、名詞と助詞が一つのトークンにまとまりやすくなります。[日本語モデルと CTOK の比較](#日本語圧縮特化モデルjglue-validation)では、語彙サイズごとの圧縮効率、CPU・GPU の処理速度、読み込み時間を確認できます。
+
+### 8 言語の専用モデル
+
+韓国語 `ko`、アラビア語 `ar`、ヒンディー語 `hi`、ロシア語 `ru`、ドイツ語 `de`、フランス語 `fr`、ポルトガル語 `pt`、タイ語 `th` には、言語別のモデルがあります。次の例の `ko` を対象言語のコードに置き換えてください。
+
+```bash
+./target/release/kototok encode --model models/kototok_ko_dp262k.ktok2 --mode dp --text '한국어 문장을 토큰으로 나눕니다.' --ids
+```
+
+8 言語の評価ファイルをそれぞれ該当する専用モデルで処理すると、合計 163,030 トークンになりました。同じ DP モードの従来版 Global 264k（208,262 トークン）より 21.72% 少なく、全ファイルを元のバイト列に復元できました。`262k` は語彙数の上限です。[言語別の実測値と再現手順](eval/language_dp/README.md)をご覧ください。
 
 ## クイックスタート
 
@@ -48,7 +60,32 @@ cargo build --release -p kototok-cli
 ./target/release/kototok export --model models/kototok_global_264k.ktok --output out.tiktoken
 ```
 
+### 空白・句読点と単語を分ける（`--mode word`）
+
+```bash
+./target/release/kototok encode --model models/clean/kototok_global_264k_strict.ktok2 \
+  --mode word --text '日本語を学ぶ。Hello, world!' --pieces
+# 日本語|を|学ぶ|。|Hello|,| |world|!
+```
+
+空白や句読点を隣の単語から切り離し、文字種の変化も使って分割します。語中のアポストロフィや小数点は前後の文字を見て扱います。日本語の漢字と仮名の境界では、学習済みの結合規則を使います。長い単語や未知語は複数のトークンになることがあります。
+
+日本語 500 文の境界 F1 は 0.8942、日本語以外の 57 言語 5,605 行では 0.7510 でした。後者のトークン数は通常の 256,709 から 445,951 に増えました。[単語境界の評価結果](eval/clean/word.json)で適合率と再現率も確認できます。
+
+Python では `tok.encode_word(text)` と `tok.encode_word_with_offsets(text)`、Rust では `Tokenizer::encode_word` を使います。単語モードで使う埋め込み表の行数は、Python の `tok.word_vocab_size` または Rust の `tok.word_vocab_size()` で確認できます。
+
 ### 単語境界を整える（`--mode strict`）
+
+再学習版の境界補正は明示的に有効にします。日本語には Sudachi、多言語には ICU の境界を学習時の手本として使います。実行時には Rust の実装とモデルファイルだけで分割できます。
+
+```bash
+./target/release/kototok encode --model models/clean/kototok_global_264k_strict.ktok2 \
+  --mode strict --text '日本語を学ぶ。' --pieces
+```
+
+68 ドメインの総トークン数は通常の 2,276,559 から 2,561,758 に増えます（約 12.5%）。トークン数を優先する場合は `--mode strict` を省略してください。
+
+#### 従来版の境界補正
 
 `kototok_global_264k_strict.ktok` は、既定では Global 264k と同じ分割を使います。CLI の `--mode strict` または Python の `Tokenizer.load(path, mode="strict")` で、日本語は Sudachi、多言語は ICU に基づく境界補正を有効にできます。補正済みの Hugging Face 版は `models/kototok_global_264k_strict_hf/` です。
 
@@ -127,7 +164,7 @@ Aligned BPE-Knockout では、学習済みモデルに対して gold 境界を�
 ### タグ付きポリシー切替（Selectable-Segmentation）
 
 Selectable-Segmentation（v2-T、`kototok_v2s_200k.ktok`）は、`.ktok` の語彙イベント列に出自タグ付き graft レイヤー（`tag_ranges`、serde 互換で新旧モデル相互ロード可）を内蔵し、確率的サンプリングではなく決定論的に言語学的忠実モードと学習 merge のみの素の圧縮モードを切り替える機構です。
-`refine --tag ja|casual|kozh|okuri` で各 graft バッチに出自タグを記録すると、実行時に `encode --mode strict`（既定・全レイヤー有効）、`--mode compress`（全 graft 無効）、`--tags kozh,okuri`（任意選択）、および Python の `Tokenizer.load(path, tags=[...])` で層を切り替えられます。
+`refine --tag ja|casual|kozh|okuri` で各 graft バッチに出自タグを記録すると、実行時に `encode --mode strict`（全レイヤー有効）、`--mode compress`（全 graft 無効）、`--tags kozh,okuri`（任意選択）、および Python の `Tokenizer.load(path, tags=[...])` で層を切り替えられます。
 また、`refine --prune-oku-edges` と `--tag okuedge` は、送り仮名語の両端をまたぐ merge をすべて切除しつつ、ランク位置に依存する prune を範囲タグではなく `(target内部ID → tag)` の疎な対応表（`tagged_prunes`）で記録するため、単一ファイルのまま `strict`（全タグ有効、`okuedge` 含む）と `balanced`（`--tags ja,casual,kozh,okuri`）を切り替えられます。
 
 ### 多言語混合と事後 graft
@@ -158,7 +195,7 @@ kototok は独自バイナリの `.ktok` / `.ktok2` に限らず、主要なト�
 | `tiktoken` | `*.tiktoken` | ○ / ○ | OpenAI `tiktoken` 形式（base64 + rank）。仕様上 `pre_tokenizer` 正規表現を持たず、kototok での読込時は標準 GPT モードとして扱う |
 | `bpe` | `vocab.json` + `merges.txt` | ○ / ○ | GPT-2 互換の ByteLevel BPE 2 ファイル形式 |
 
-Hugging Face 形式（`hf` / `hf-dir`）の書き出しでは `pre_tokenizer` 設定に `AsymScript`・`StrictScript`・`StandardGpt` と `global` 拡張フラグを反映するため、Hugging Face `tokenizers` ランタイムおよび kototok 再読込の両方で動作を再現できます。
+Hugging Face 形式（`hf` / `hf-dir`）の書き出しでは `pre_tokenizer` 設定に `AsymScript`・`StrictScript`・`StandardGpt` と `global` 拡張フラグを反映するため、どちらの実装でも元のテキストを復元できます。ただし、ネイティブ版と Hugging Face 版では分割位置や ID が異なる場合があります。保存した ID は、作成時と同じ形式・語彙で復号してください。
 
 ## 評価
 
@@ -167,10 +204,12 @@ Hugging Face 形式（`hf` / `hf-dir`）の書き出しでは `pre_tokenizer` �
 - 境界指標は (1) 人手作成の 150 文（held-out 分割 50 文）と (2) Sudachi 自動生成の jawiki 3000 文（surgery 2500 / held-out 500）の 2 種類で計測しており、Sudachi gold のほうが細かく分割するため、その F1 スケールは低く、hand-gold の数値とは直接比較できません。
 - 外部比較用の境界指標は 150 行の hand gold 全体で算出しており、kototok の refined モデルについてはこれに加えて held-out スコアを報告しています（報告 F1 は held-out 部分のみ）。
 - Sarashina3 の公開値 2.0 chars/token は非公開テストセットに基づくため同一条件ベンチマークではなく目標値として扱い、Casual/SNS テキスト（v2-BKO3 3.97 B/T vs gemma2 3.72）は数行の小さな合成エッジセット上の方向性の指標にとどまります。
-- v2-BKO3 の境界指標は同じ生成レシピで新たに再生成した別の Sudachi holdout（未見 500 行）で計測しているため、スケールは比較可能ですが後述の Matched held-out comparison 表（s3o-BKO2 等）と行単位で同一ではありません。
+- v2-BKO3 の境界指標は同じ生成レシピで新たに再生成した別の Sudachi holdout（評価用 500 行）で計測しているため、スケールは比較可能ですが後述の Matched held-out comparison 表（s3o-BKO2 等）と行単位で同一ではありません。
 - 2026-11 のリーク監査では、主要レイヤー（`ja`/`casual`/`kozh`/`okuri`/`okuedge`）への適用記録があるすべての gold ファイルで 500 行 holdout との重複がゼロ（完全一致および先頭 60 文字一致）であり、holdout を含む分割前の中間集合 `gold_ja_v2`（3000 行）は refine 入力として未記録であるうえ、`gold_ja_v2` を入力に使わずに再構築した別系統の学習パスでも同等のスコア（balanced F1 0.865 / oku 86.0%）を確認済みです。
 
 ### 圧縮効率の比較
+
+> **旧 200k 系の評価には学習データとの重複があります。** 基礎学習用の `train_corpus_jw.txt` に `test_mixed_ja_code.txt` の全文（67,710 バイト）と `test_code.txt` の冒頭 6,508 バイトが含まれていました。Sudachi と UniDic の評価用 500 文のうち、それぞれ 88 文が同じ学習ファイルの行と一致しました。従来の監査対象は境界補正の入力に限られます。旧モデルの該当スコアは未知の文章への性能を示すものではありません。
 
 #### 32k 実データと合成データ
 
@@ -261,8 +300,12 @@ EN 圧縮でも `asym-full`（200k）は `tiktoken` o200k（3.9569）および c
 
 #### 68 ドメイン多言語・数式・コード横断評価（264k）
 
-公開データセット（`FineWeb-Edu` 英語、`FineWeb-2` 57 言語、`FineMath-4plus` 数式、`the-stack-smol-xl` 9 プログラミング言語）から学習用と完全に非重複の held-out 評価セット（計 68 ドメイン・11.16MB）を構築し、総トークン数（少ないほど高圧縮）を比較しました。
-同一 286MB コーパスで学習した対照モデル `kototok-Global-Same` と `HF-Global-264k`、主要言語の配分を整えた完全非重複 1.03GB コーパスで学習した `kototok_global_264k.ktok`、および公開外部トークナイザー 11 モデル（`Custom Global 264,498` を含む計 12 外部モデル）の結果を示します（詳細 JSON は [eval/global_68/bench_final.json](eval/global_68/bench_final.json) と [eval/global_68/bench_same.json](eval/global_68/bench_same.json) に格納）。
+この節は従来版の測定記録です。比較表の Qwen3 と Qwen2.5 は全 68 ドメインで同数だったため、12 の比較ラベルに対して異なる結果は 11 組です。
+
+> 評価用と学習用のファイルは分けていますが、[行単位の照合](eval/language_dp/global_overlap.txt)では 68 ドメイン中 65 ドメインに共通の行がありました。短い記号や定型文も含みます。以下は同じ評価ファイルでの比較で、全文が未知のデータでの結果とは限りません。
+
+公開データセット（`FineWeb-Edu` 英語、`FineWeb-2` 57 言語、`FineMath-4plus` 数式、`the-stack-smol-xl` 9 プログラミング言語）から評価セット（計 68 ドメイン・11.16MB）を構築し、総トークン数（少ないほど高圧縮）を比較しました。
+同一 286MB コーパスで学習した対照モデル `kototok-Global-Same` と `HF-Global-264k`、主要言語の配分を整えた 1.03GB コーパスで学習した `kototok_global_264k.ktok`、および公開外部トークナイザー 11 モデル（`Custom Global 264,498` を含む計 12 外部モデル）の結果を示します（詳細 JSON は [eval/global_68/bench_final.json](eval/global_68/bench_final.json) と [eval/global_68/bench_same.json](eval/global_68/bench_same.json) に格納）。
 
 | モデル | 語彙数 | Language (58言語) | Math | Code (9言語) | GrandTotal | `kototok-Global-264k` の勝数 |
 | --- | ---: | ---: | ---: | ---: | ---: | --- |
@@ -343,7 +386,7 @@ RTX 3070 で 16 MiB の入力を処理しました。前処理と転送を含め
 **学習データの重複とモデル選択の注意点**
 
 - 日本語モデルの学習前に、JNLI・JSTS・日本語散文の空でない評価行をそのまま含む学習行を [73,380 行除外しました](eval/ja_compression/OVERLAP_FILTER_REPORT.txt)。表記ゆれや言い換えは検出対象外です。
-- 英語散文（187,221 バイト）を DP で処理すると、Global 264k の 44,438 ID に対して日本語 262k は 56,090 ID（+26.2%）でした。Sudachi を基準にした未見の 500 文でも、名詞と助詞の過結合率は 39.7% から 62.7% に上がりました。英語を多く含む入力には Global、単語境界を重視する場合は `--mode strict` に対応するモデルをおすすめします。
+- 英語散文（187,221 バイト）を DP で処理すると、Global 264k の 44,438 ID に対して日本語 262k は 56,090 ID（+26.2%）でした。Sudachi を基準にした評価用の 500 文でも、名詞と助詞の過結合率は 39.7% から 62.7% に上がりました。英語を多く含む入力には Global、単語境界を重視する場合は `--mode strict` に対応するモデルをおすすめします。
 
 ### 形態素境界と送り仮名保持
 
@@ -364,7 +407,7 @@ RTX 3070 で 16 MiB の入力を処理しました。前処理と転送を含め
 | mistral (32k) | 0.0000 | 0.00 | 100.00 |
 
 外部モデルのうち `llama3` は名詞+助詞を 100% 過結合して日本語境界を保てておらず、`s3h` では `美|味しい` や `山手線` も 1 トークン化できました（ただし `気|持ちよく` は語彙競合により稀に分割が残ります）。
-続いて、未見 500 文の Sudachi gold（500 unseen lines）における同一条件比較（Matched held-out comparison）を示します。
+続いて、評価用 500 文の Sudachi goldにおける同一条件比較（Matched held-out comparison）を示します。
 
 | tokenizer | boundary F1 | okurigana integrity | noun+particle overmerge |
 |---|---:|---:|---:|
@@ -425,7 +468,9 @@ kototok は上位 7 枠中 5 枠を占めてすべての汎用多言語トーク
 
 ## 配布モデル
 
-`models/` には学習済みモデル **14 種**（KTOK v1 `.ktok` 7 種、KTOK v2 `.ktok2` **7 種**）と、Global 264k の通常版と境界補正版を Hugging Face 形式で保存した 2 ディレクトリがあります。サイズはバイト単位で、ディレクトリは中の 3 ファイルの合計です。
+[`models/clean/`](models/clean/) の 6 種は、Global 264k と 200k の通常版・境界補正版、中国語とスペイン語の圧縮用モデルです。再学習版と従来の Hugging Face 版の間で ID を使い回さないでください。
+
+`models/` 直下には学習済みモデル **24 種**（KTOK v1 `.ktok` 7 種、KTOK v2 `.ktok2` **17 種**）と、Global 264k の通常版と境界補正版を Hugging Face 形式で保存した 2 ディレクトリがあります。サイズはバイト単位で、ディレクトリは中の 3 ファイルの合計です。
 
 | ファイル | サイズ（バイト） | 用途と特徴 |
 | --- | ---: | --- |
@@ -440,23 +485,29 @@ kototok は上位 7 枠中 5 枠を占めてすべての汎用多言語トーク
 | `models/kototok_ja_dp8k.ktok2` | 400,574 | 日本語圧縮向け。語彙数 8,192、`--mode dp` |
 | `models/kototok_ja_dp64k.ktok2` | 3,774,880 | 日本語圧縮向け。語彙数 65,536、`--mode dp` |
 | `models/kototok_ja_dp262k.ktok2` | 15,951,991 | 日本語圧縮向け。語彙数 262,144、`--mode dp` |
+| `models/kototok_zh_dp262k.ktok2` | 15,161,593 | 中国語向け。語彙数 262,144 |
+| `models/kototok_es_dp262k.ktok2` | 9,605,131 | スペイン語向け。語彙数 166,720 |
+| `models/kototok_{ar,de,fr,hi,ko,pt,ru,th}_dp262k.ktok2` | 計 72,144,324 | [8 言語の専用モデル](eval/language_dp/results.csv)。語彙数 90,804〜202,423 |
 | `models/kototok_v2s_200k.ktok` | 46,824,825 | 日本語の分割をタグで切り替えられるモデル。全タグ有効時の語彙数 281,630 |
 | `models/kototok_v2_bko3_200k.ktok` | 43,613,765 | 日本語・韓国語・中国語の境界を補正したモデル。語彙数 264,498 |
 | `models/kototok_s3o_bko2_200k.ktok` | 35,897,817 | Sudachi 評価で送り仮名保持率 94.1% |
 | `models/kototok_s3o_bko3_200k.ktok` | 35,901,524 | trigram 言語モデル評価で 1.437 ビット/バイト |
 | `models/kototok_s3n_bko5_200k.ktok` | 39,862,579 | 日本語散文で 5.77 バイト/トークン |
 
-配布する `.ktok2` 7 種の不正な UTF-8 学習トークン数は、いずれも 0 です。
+配布する `.ktok2` 17 種の不正な UTF-8 学習トークン数は、いずれも 0 です。
+旧モデルでは s3n-BKO5 が 1,681 件、s3o-BKO2 が 2 件、s3o-BKO3 が 9 件です。Hugging Face 版を kototok で読み直すと通常版・境界補正版ともに 661 件です。[復元テストと語彙の監査結果](eval/language_dp/README.md)を参照してください。
 
 なお `kototok_global_264k.ktok` は事後 graft を施していないため `invalid_utf8_learned_tokens = 0` です。v2-T と v2-BKO3 は学習時の UTF-8 原子性によりベースモデルの不正 UTF-8 学習トークンは 0 ですが、事後修復の graft 層が文字境界をまたぐバイト断片を中間ピースとして追加するため、`inspect` 上の `invalid_utf8_learned_tokens` は v2-T が 1,004 件（0.36%）、v2-BKO3 が 1,069 件（0.40%）となります。これらはエンコード時にそのまま出力され得る語彙内断片であり、decode はバイト列連接で復元するため完全可逆性には影響しません。
 
 **学習データと作成方法**
 
+- 新しい 8 言語の専用モデルでは、[Hugging Face FineWeb-2](https://huggingface.co/datasets/HuggingFaceFW/fineweb-2) の各言語の学習データから、評価行を含む行を除外しました。中国語版とスペイン語版は、評価行を除いて再学習したものを `models/clean/` に収録しました。
+
 - Global は `--preset global` で学習しました。Global 264k の学習データには FineWeb-Edu、FineWeb-2、FineMath-4plus、the-stack-smol-xl、日本語版 Wikipedia を使いました。
-- 日本語 DP 3 種は、[FineWeb-2](https://huggingface.co/datasets/HuggingFaceFW/fineweb-2) の日本語データと少量の日本語版 Wikipedia から評価行との重複を除いた同じコーパス（862,364 行、110,453,142 バイト）を使いました。いずれも `--preset asym-no-acsg` で学習し、`--phase1-ratio` は 8k が 0.95、64k と 262k が 0.40 です。詳細は [8k・64k の学習条件](eval/ja_compression/FINAL_SCORE_8K_64K.txt)と [262k の学習スクリプト](eval/ja_compression/train_kototok_ja_dp262k.sh)を参照してください。
+- 日本語 DP 3 種は、[FineWeb-2](https://huggingface.co/datasets/HuggingFaceFW/fineweb-2) の日本語データから評価行との重複を除いた同じコーパス（862,364 行、110,453,142 バイト）を使いました。いずれも `--preset asym-no-acsg` で学習し、`--phase1-ratio` は 8k が 0.95、64k と 262k が 0.40 です。詳細は [8k・64k の学習条件](eval/ja_compression/FINAL_SCORE_8K_64K.txt)と [262k の学習スクリプト](eval/ja_compression/train_kototok_ja_dp262k.sh)を参照してください。
 - 200k 系は、日本語版・英語版 Wikipedia、青空文庫、OSS のコードなどを使って学習し、`kototok refine` で単語境界を補正しました。
 
-モデルファイルは本リポジトリと同じ MIT OR Apache-2.0 のデュアルライセンスです。学習データに由来する条件（日本語版 Wikipedia の CC BY-SA など）は利用目的に応じて確認してください。
+ソフトウェアのライセンスとは別に、モデルの再配布には学習データの利用条件を確認する必要があります。旧モデルの一部は元ファイルの一覧を復元できていません。[データの出典と利用条件](docs/DATA_SOURCES.md)をご覧ください。
 
 ダウンロードしたファイルの整合性は、次のコマンドで確認できます。
 
@@ -470,17 +521,17 @@ kototok は上位 7 枠中 5 枠を占めてすべての汎用多言語トーク
 
 | クレート | 役割 |
 | --- | --- |
-| `crates/kototok-core` | DFA 前処理・エンコード/デコード・7 形式入出力・モデル定義（74 テスト） |
+| `crates/kototok-core` | DFA 前処理・エンコード/デコード・7 形式入出力・モデル定義（81 テスト） |
 | `crates/kototok-train` | Rayon 並列トレーナー（Phase-1 BPE + 階層フォールバック Phase-2 + Unicode シンボルシード、21 テスト） |
-| `crates/kototok-cli` | `kototok` バイナリ（`train` / `encode` / `decode` / `export` / `convert` / `inspect` / `viz` / `refine` / `bench`、統合テスト 6 件） |
+| `crates/kototok-cli` | `kototok` バイナリ（`train` / `encode` / `decode` / `export` / `convert` / `inspect` / `viz` / `refine` / `bench`、統合テスト 8 件） |
 | `crates/kototok-cuda` | CUDA によるバッチ DP（既定で 2 テスト、`cuda` 有効時は計 7 テスト） |
 | `crates/kototok-py` | Python バインディング（`import kototok`）。全 7 形式の読み書き、エンコード、デコード、学習に対応 |
 
 ```bash
 cargo build --release -p kototok-cli
 export PATH="$PWD/target/release:$PATH"
-cargo test --workspace                   # 103 件
-cargo test --workspace --features cuda   # CUDA 対応環境では 108 件
+cargo test --workspace                   # 112 件
+cargo test --workspace --features cuda   # CUDA 対応環境では 117 件
 cargo clippy --workspace --all-targets -- -D warnings
 cargo clippy --workspace --all-targets --features cuda -- -D warnings
 
@@ -529,10 +580,13 @@ kototok train --input eval/artifacts_real/data/train_corpus_s3f.txt \
 ### Python バインディングとポリシー切替
 
 ```bash
-PYO3_PYTHON=$(which python3) cargo build --release -p kototok-py
+PYTHON=python3.13
+PYO3_PYTHON=$(command -v "$PYTHON") cargo build --release -p kototok-py
 mkdir -p pylib
-cp target/release/libkototok.so pylib/kototok.so   # sys.path 上に置く
+suffix=$("$PYTHON" -c 'import sysconfig; print(sysconfig.get_config_var("EXT_SUFFIX"))')
+cp target/release/libkototok.so "pylib/kototok$suffix"
 export PYTHONPATH="$PWD/pylib${PYTHONPATH:+:$PYTHONPATH}"
+"$PYTHON" -c 'import kototok; print(kototok.__file__)'
 # または maturin: cd crates/kototok-py && maturin develop --release
 # または pip（ABI タグ付きで目的の環境へインストール）: pip install ./crates/kototok-py
 ```
@@ -541,6 +595,10 @@ export PYTHONPATH="$PWD/pylib${PYTHONPATH:+:$PYTHONPATH}"
 
 ```python
 import kototok
+
+ko = kototok.Tokenizer.load("models/kototok_ko_dp262k.ktok2")
+sample = "한국어 문장을 토큰으로 나눕니다."
+assert ko.decode(ko.encode_dp(sample)) == sample
 
 tok = kototok.train("corpus.txt", output="model.ktok", vocab_size=4096, preset="asym-full")
 # .ktok / .ktok2 / tokenizer.json / hf-dir / .tiktoken / bpe-dir / .json を自動判定して読込可能
@@ -578,12 +636,12 @@ python run_eval.py --vocab-size 32768 --output-dir artifacts_real
 python make_chart.py artifacts_real
 ```
 
-500 文 holdout の境界指標と下流代理指標は、`pylib/kototok.so` と `eval` 依存パッケージを用意したうえで、`eval/gold_unidic.py`（UniDic gold 生成）、`eval/boundary_holdout.py`（Sudachi/UniDic 境界評価）、および `eval/downstream_trigram.py`（64MiB jawiki 学習・363KiB held-out 評価の trigram-LM 交差エントロピー計測）で再現できます。
+500 文 holdout の境界指標と下流代理指標は、`pylib/` に構築した Python 拡張と `eval` 依存パッケージを用意したうえで、`eval/gold_unidic.py`（UniDic gold 生成）、`eval/boundary_holdout.py`（Sudachi/UniDic 境界評価）、および `eval/downstream_trigram.py`（64MiB jawiki 学習・363KiB held-out 評価の trigram-LM 交差エントロピー計測）で再現できます。
 
 68 ドメイン多言語・数式・コード評価および `kototok_global_264k.ktok` の学習は次の手順で再現できます。
 
 ```bash
-# 68 ドメインの非重複評価セット（11.16MB）と学習コーパスを構築
+# 68 ドメインの評価セット（11.16MB）と学習コーパスを構築
 eval/.venv/bin/python eval/global_corpus_builder.py --workers 8            # 286MB 同一コーパス対照用
 eval/.venv/bin/python eval/global_corpus_builder.py --balanced --workers 8 # 1.03GB バランス学習用
 
@@ -612,4 +670,4 @@ eval/.venv/bin/python eval/global_bench.py \
 
 ## ライセンス
 
-[MIT](LICENSE-MIT) OR [Apache-2.0](LICENSE-APACHE) のデュアルライセンスです。
+ソフトウェアは [MIT](LICENSE-MIT) OR [Apache-2.0](LICENSE-APACHE) のデュアルライセンスです。
