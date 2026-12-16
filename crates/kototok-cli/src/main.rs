@@ -190,6 +190,9 @@ enum Command {
         /// Okurigana boost multiplier for low-gate Kanji->Hiragana pairs.
         #[arg(long)]
         beg_okuri_boost: Option<f64>,
+        /// Enable script-agnostic unsupervised `UniBEG` pre-chunking during Phase 1.
+        #[arg(long)]
+        unibeg: bool,
         /// Rayon worker threads (0 = default pool size).
         #[arg(long)]
         threads: Option<usize>,
@@ -328,6 +331,35 @@ enum Command {
         #[command(flatten)]
         policy: EncodePolicyArgs,
     },
+    /// Unsupervised script-agnostic word segmentation (`UniBEG`, 0-ML, cipher-invariant)
+    /// and optional lossless `kototok` token encoding.
+    Continua {
+        /// Input text file (stdin when `--text` is absent too).
+        #[arg(long)]
+        input: Option<PathBuf>,
+        /// Literal text to segment.
+        #[arg(long)]
+        text: Option<String>,
+        /// Optional external unlabeled corpus to induce `UniBEG` boundaries from
+        /// (defaults to inducing from the input text itself).
+        #[arg(long)]
+        train_corpus: Option<PathBuf>,
+        /// Maximum UTF-8 bytes streamed from `--train-corpus` (or input when self-fitting)
+        /// for `UniBEG` boundary induction.
+        #[arg(long, default_value_t = 2 * 1024 * 1024)]
+        max_train_bytes: usize,
+        /// Optional `kototok` model path for lossless token ID encoding inside induced spans.
+        #[arg(long)]
+        model: Option<PathBuf>,
+        /// Print space-separated token ids (requires `--model`).
+        #[arg(long, requires = "model")]
+        ids: bool,
+        /// Print `|`-delimited spans or token pieces.
+        #[arg(long)]
+        pieces: bool,
+        #[command(flatten)]
+        policy: EncodePolicyArgs,
+    },
 }
 
 fn parse_preset(s: &str) -> Result<TrainPreset, String> {
@@ -384,6 +416,7 @@ fn run() -> Result<(), DynError> {
             beg_particle_hi,
             beg_phase2,
             beg_okuri_boost,
+            unibeg,
             threads,
         } => {
             if let Some(t) = threads
@@ -468,6 +501,9 @@ fn run() -> Result<(), DynError> {
             }
             if let Some(v) = beg_okuri_boost {
                 cfg.beg_okuri_boost = v;
+            }
+            if unibeg {
+                cfg.unibeg_enabled = true;
             }
             let model = train(&corpus, &cfg)?;
             if let Some(format) = format {
@@ -726,6 +762,86 @@ fn run() -> Result<(), DynError> {
                 println!("total_secs: {total_secs:.4}");
                 println!("mb_per_sec: {mb_per_sec:.2}");
                 println!("tokens_per_sec: {tokens_per_sec:.0}");
+            }
+            Ok(())
+        }
+        Command::Continua {
+            input,
+            text,
+            train_corpus,
+            max_train_bytes,
+            model,
+            ids,
+            pieces,
+            policy,
+        } => {
+            use std::io::BufRead;
+            let input_text = read_text(input.as_deref(), text)?;
+            let mut train_lines: Vec<String> = Vec::new();
+            let mut bytes_acc = 0usize;
+            if let Some(train_path) = train_corpus {
+                let reader = io::BufReader::new(fs::File::open(train_path)?);
+                for line in reader.lines() {
+                    let line = line?;
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    bytes_acc += trimmed.len();
+                    train_lines.push(trimmed.to_string());
+                    if bytes_acc >= max_train_bytes {
+                        break;
+                    }
+                }
+            } else {
+                for line in input_text.lines() {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    bytes_acc += trimmed.len();
+                    train_lines.push(trimmed.to_string());
+                    if bytes_acc >= max_train_bytes {
+                        break;
+                    }
+                }
+            }
+            let ub = kototok_core::unibeg::UniBegModel::fit(
+                &train_lines,
+                true,
+                &kototok_core::unibeg::UniBegConfig::default(),
+            );
+            if let Some(model_path) = model {
+                let tok = load_tokenizer_for(&model_path, &policy)?;
+                let tok_ids = tok.encode_continua(&input_text, &ub)?;
+                if ids || !pieces {
+                    let s: Vec<String> = tok_ids.iter().map(|id| id.to_string()).collect();
+                    println!("{}", s.join(" "));
+                }
+                if pieces {
+                    let spans = tok.encode_continua_with_offsets(&input_text, &ub)?;
+                    let ps: Vec<String> = spans
+                        .into_iter()
+                        .map(|(id, _, _)| {
+                            tok.decode_lossy(&[id])
+                        })
+                        .collect();
+                    println!("{}", ps.join("|"));
+                }
+            } else {
+                for line in input_text.lines() {
+                    let spans = ub.segment_text_bytes(line);
+                    let words: Vec<&str> = spans
+                        .into_iter()
+                        .map(|(a, b)| &line[a..b])
+                        .filter(|s| !s.chars().all(char::is_whitespace))
+                        .collect();
+                    if pieces {
+                        println!("{}", words.join("|"));
+                    } else {
+                        println!("{}", words.join(" "));
+                    }
+                }
             }
             Ok(())
         }

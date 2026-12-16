@@ -84,6 +84,8 @@ pub struct TrainConfig {
     pub beg_okuri_boost: f64,
     /// Extra never-mergeable special tokens appended after the byte entries.
     pub special_tokens: Vec<String>,
+    /// Enable script-agnostic unsupervised `UniBEG` word-boundary pre-chunking during Phase 1.
+    pub unibeg_enabled: bool,
 }
 
 impl Default for TrainConfig {
@@ -176,6 +178,7 @@ impl TrainPreset {
                 beg_phase2: false,
                 beg_okuri_boost: 0.0,
                 special_tokens: Vec::new(),
+                unibeg_enabled: false,
             };
         }
         let (mode, byte_mode) = match self {
@@ -219,6 +222,7 @@ impl TrainPreset {
             beg_phase2: true,
             beg_okuri_boost: 0.0,
             special_tokens: Vec::new(),
+            unibeg_enabled: false,
         }
     }
 }

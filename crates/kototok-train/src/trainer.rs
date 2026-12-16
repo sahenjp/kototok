@@ -70,6 +70,7 @@ pub fn train(corpus: &str, cfg: &TrainConfig) -> Result<Model, TrainError> {
         }
     }
     let chunks = std::mem::take(&mut counts.chunk_counts);
+    let unibeg = counts.unibeg.take();
     drop(counts);
     trainer.run_phase1(&chunks);
     if cfg.phase2_enabled && trainer.alive_vocab_count < cfg.vocab_size {
@@ -77,7 +78,7 @@ pub fn train(corpus: &str, cfg: &TrainConfig) -> Result<Model, TrainError> {
         let mut table: Vec<_> = chunks.into_keys().collect();
         table.sort_unstable();
         trainer.progress("phase2 counting");
-        let segments = count_segments(&blocks, cfg, &table);
+        let segments = count_segments(&blocks, cfg, &table, unibeg.as_ref());
         if started.is_some() {
             eprintln!("[train] phase2 retained_segments={}", segments.len());
         }

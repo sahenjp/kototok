@@ -5,6 +5,7 @@ pub mod formats;
 pub mod model;
 pub mod pretok;
 pub mod script;
+pub mod unibeg;
 
 mod dp;
 mod word;

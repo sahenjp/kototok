@@ -1042,6 +1042,32 @@ impl Tokenizer {
         self.encode_final_ids(text)
     }
 
+    fn encode_span_slices<'a>(
+        &self,
+        spans: impl Iterator<Item = &'a str>,
+    ) -> Result<Vec<u32>, KototokError> {
+        ENCODE_SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            let EncodeScratch { pts, segment } = &mut *scratch;
+            let mut out = Vec::with_capacity(256);
+            let cfg = &self.model.pretok;
+            for span in spans {
+                pretokenize_into(span, cfg, pts);
+                for window in pts.chunks(cfg.max_segment_chunks.max(1)) {
+                    segment.clear();
+                    for pt in window {
+                        self.encode_phase1_internal_into(
+                            &span.as_bytes()[pt.start..pt.end],
+                            segment,
+                        )?;
+                    }
+                    self.append_phase2_final(segment, &mut out)?;
+                }
+            }
+            Ok(out)
+        })
+    }
+
     /// Replays the retained model layers within word-like spans. Whitespace
     /// and punctuation cannot absorb adjacent words. The model still decides
     /// how to split each span, including mixed kanji and kana.
@@ -1056,28 +1082,35 @@ impl Tokenizer {
                 .map_err(|e| KototokError::InvalidFormat(e.to_string()))?
                 .encode_word(text);
         }
-        ENCODE_SCRATCH.with(|cell| {
-            let mut scratch = cell.borrow_mut();
-            let EncodeScratch { pts, segment } = &mut *scratch;
-            let mut out = Vec::with_capacity((text.len() / 4 + 8).min(RESERVE_CAP));
-            let cfg = &self.model.pretok;
-            for span in crate::word::spans(text) {
-                pretokenize_into(span, cfg, pts);
-                // The scanner has already sealed both edges. Keep internal
-                // apostrophes and decimal separators available to Phase 2.
-                for window in pts.chunks(cfg.max_segment_chunks.max(1)) {
-                    segment.clear();
-                    for pt in window {
-                        self.encode_phase1_internal_into(
-                            &span.as_bytes()[pt.start..pt.end],
-                            segment,
-                        )?;
-                    }
-                    self.append_phase2_final(segment, &mut out)?;
-                }
-            }
-            Ok(out)
-        })
+        self.encode_span_slices(crate::word::spans(text))
+    }
+
+    /// Encodes text within unsupervised `UniBEG` word-boundary spans, guaranteeing
+    /// lossless byte round-trip across any script or space-stripped continua.
+    pub fn encode_continua(
+        &self,
+        text: &str,
+        unibeg: &crate::unibeg::UniBegModel,
+    ) -> Result<Vec<u32>, KototokError> {
+        if let Some(layers) = &self.word_layers {
+            return layers
+                .compiled
+                .as_ref()
+                .map_err(|e| KototokError::InvalidFormat(e.to_string()))?
+                .encode_continua(text, unibeg);
+        }
+        let spans = unibeg.segment_text_bytes(text);
+        self.encode_span_slices(spans.into_iter().map(|(a, b)| &text[a..b]))
+    }
+
+    /// [`Tokenizer::encode_continua`] with `(final_id, byte_start, byte_end)` offsets.
+    pub fn encode_continua_with_offsets(
+        &self,
+        text: &str,
+        unibeg: &crate::unibeg::UniBegModel,
+    ) -> Result<Vec<(u32, usize, usize)>, KototokError> {
+        let ids = self.encode_continua(text, unibeg)?;
+        self.offsets_for(&ids)
     }
 
     fn final_bytes(&self) -> FinalByteTable<'_> {
@@ -1985,6 +2018,26 @@ mod tests {
                 let ids = tok.encode(&s).unwrap();
                 prop_assert_eq!(tok.decode(&ids).unwrap(), s);
             }
+        }
+
+        #[test]
+        fn continua_encode_roundtrips_and_respects_boundaries() {
+            let corpus = vec![
+                "新しいトークナイザーは日本語を扱う".to_string(),
+                "新しいモデルの境界を理解する".to_string(),
+                "日本語のトークナイザーを試す".to_string(),
+            ];
+            let ub = crate::unibeg::UniBegModel::fit(
+                &corpus,
+                true,
+                &crate::unibeg::UniBegConfig::default(),
+            );
+            let tok = Tokenizer::from_model(base_model(vec![], vec![], 0)).unwrap();
+            let text = "新しい日本語を扱う。";
+            let ids = tok.encode_continua(text, &ub).unwrap();
+            assert_eq!(tok.decode(&ids).unwrap(), text);
+            let spans = tok.encode_continua_with_offsets(text, &ub).unwrap();
+            assert_eq!(spans.last().unwrap().2, text.len());
         }
     }
 }
